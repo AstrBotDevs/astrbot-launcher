@@ -17,9 +17,8 @@ fn build_ctrlc_sender() -> Result<(), Box<dyn Error>> {
     let manifest_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or("missing manifest dir")?);
     let target = env::var("TARGET")?;
-    // A separate target directory avoids waiting on the outer Cargo build's lock.
-    let target_dir =
-        PathBuf::from(env::var_os("OUT_DIR").ok_or("missing OUT_DIR")?).join("ctrlc-sender-target");
+    // Keep the nested Cargo build's lock separate and its paths short for MSVC.
+    let target_dir = manifest_dir.join("target").join("ctrlc-sender");
     let status = Command::new(env::var_os("CARGO").ok_or("missing CARGO")?)
         .current_dir(&manifest_dir)
         .args([
