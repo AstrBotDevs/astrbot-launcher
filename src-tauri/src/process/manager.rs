@@ -13,6 +13,8 @@ use super::control::graceful_shutdown;
 use super::monitor;
 use super::{InstanceProcess, InstanceRuntimeInfo, InstanceState, RuntimeEvent};
 use crate::backup::find_pending_auto_backup;
+use crate::component::get_python_for_version;
+use crate::config::load_manifest;
 use crate::error::{AppError, ErrorKind, Result};
 use crate::instance::lifecycle;
 use crate::utils::sync::lock_mutex_recover;
@@ -330,6 +332,13 @@ impl ProcessManager {
                 pending_auto_backup.filename, pending_auto_backup.path
             )));
         }
+
+        let manifest = load_manifest()?;
+        let instance = manifest
+            .instances
+            .get(id)
+            .ok_or_else(|| AppError::instance_not_found(id))?;
+        get_python_for_version(&instance.version)?;
 
         // Phase 1: lock → check → prepare stop if running, or insert Starting directly
         let stop_info = {

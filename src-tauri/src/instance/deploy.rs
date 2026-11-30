@@ -91,6 +91,7 @@ async fn deploy_instance_with_version_impl(
         .iter()
         .find(|v| v.version == version)
         .ok_or_else(|| AppError::version_not_found(version))?;
+    let python = component::get_python_for_version(version)?;
 
     let zip_path = std::path::PathBuf::from(&installed.zip_path);
     if !zip_path.exists() {
@@ -119,7 +120,7 @@ async fn deploy_instance_with_version_impl(
     let venv_python = get_venv_python(&venv_dir);
     if !venv_python.exists() {
         emit_progress(app_handle, instance_id, "venv", "正在创建虚拟环境...", 40);
-        component::create_venv(&venv_dir, version).await?;
+        component::create_venv(&venv_dir, &python).await?;
         emit_progress(app_handle, instance_id, "venv", "虚拟环境创建完成", 50);
     }
 
@@ -161,6 +162,7 @@ pub async fn repair_instance(
         )));
     }
 
+    component::get_python_for_version(&version)?;
     emit_progress(app_handle, instance_id, "extract", "正在准备修复实例...", 5);
 
     let core_dir = get_instance_core_dir(instance_id);

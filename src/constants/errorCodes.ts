@@ -33,7 +33,8 @@ const ERROR_TEMPLATES: Record<number, ErrorTemplate> = {
   [ErrorCode.NETWORK]: (p) =>
     p.url ? `无法连接到 ${p.url}: ${p.detail}` : `网络错误: ${p.detail}`,
   [ErrorCode.PYTHON]: 'Python 错误: {detail}',
-  [ErrorCode.PYTHON_NOT_INSTALLED]: 'Python 未安装',
+  [ErrorCode.PYTHON_NOT_INSTALLED]: (p) =>
+    `请先在「版本管理 → 组件管理」中下载 ${p.component_name || 'Python 组件'}`,
   [ErrorCode.PROCESS]: '进程错误: {detail}',
   [ErrorCode.PROCESS_LOCKING]: '{detail}',
   [ErrorCode.PORT_OCCUPIED]: '端口 {port} 已被占用',

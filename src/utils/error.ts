@@ -69,5 +69,9 @@ export function parseProcessLockingError(error: unknown): ProcessLockingErrorInf
  */
 export function handleApiError(error: unknown, fallbackMessage = '操作失败'): void {
   const msg = getErrorMessage(error);
+  if (isAppError(error) && error.code === ErrorCode.PYTHON_NOT_INSTALLED) {
+    message.warning(msg);
+    return;
+  }
   message.error(msg || fallbackMessage);
 }

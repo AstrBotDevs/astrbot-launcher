@@ -1,5 +1,5 @@
 use super::types::ComponentId;
-use super::{nodejs, python, uv};
+use super::{nodejs, python::PythonRuntime, uv};
 
 #[derive(Clone, Copy)]
 pub struct ComponentDescriptor {
@@ -8,11 +8,16 @@ pub struct ComponentDescriptor {
     pub is_installed: fn() -> bool,
 }
 
-pub const COMPONENT_DESCRIPTORS: [ComponentDescriptor; 3] = [
+pub const COMPONENT_DESCRIPTORS: [ComponentDescriptor; 4] = [
     ComponentDescriptor {
         id: ComponentId::Python,
-        description: "Python 3.10 / 3.12 运行时",
-        is_installed: python::is_component_installed,
+        description: "AstrBot v4.14.7 及更新版本所需的运行时",
+        is_installed: || PythonRuntime::Py312.is_installed(),
+    },
+    ComponentDescriptor {
+        id: ComponentId::PythonCompat,
+        description: "AstrBot v4.14.6 及更早版本所需的运行时",
+        is_installed: || PythonRuntime::Py310.is_installed(),
     },
     ComponentDescriptor {
         id: ComponentId::Nodejs,

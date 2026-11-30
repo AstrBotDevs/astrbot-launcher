@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use reqwest::Client;
 use tauri::AppHandle;
 use tokio::process::Command;
+use tokio::sync::Mutex;
 
 use super::common::install_from_archive_with_progress;
+use super::types::ComponentId;
 use crate::archive::ArchiveFormat;
 use crate::config::{load_config, AppConfig};
 use crate::error::{AppError, Result};
@@ -16,107 +18,130 @@ use crate::platform::{
 use crate::utils::net::{ensure_success_status, send_get};
 use crate::utils::paths::{get_python_exe_path, get_python_runtime_dir, get_venv_python};
 
-const RUNTIME_PY310: &str = "py310";
-const RUNTIME_PY312: &str = "py312";
-
-/// Check whether the unified python component is installed.
-/// Python is considered installed only when both 3.10 and 3.12 runtimes exist.
-pub(super) fn is_component_installed() -> bool {
-    is_runtime_installed(RUNTIME_PY310) && is_runtime_installed(RUNTIME_PY312)
+#[derive(Clone, Copy)]
+pub(super) enum PythonRuntime {
+    Py310,
+    Py312,
 }
 
-/// Determine whether a given AstrBot version requires Python 3.10.
-/// v4.14.6 and earlier -> 3.10, v4.14.7+ -> 3.12.
-fn requires_python310(version: &str) -> bool {
-    let version = version.strip_prefix('v').unwrap_or(version);
-    let parts: Vec<u32> = version.split('.').filter_map(|s| s.parse().ok()).collect();
-
-    match parts.as_slice() {
-        [major, minor, patch, ..] => (*major, *minor, *patch) <= (4, 14, 6),
-        [major, minor] => (*major, *minor) <= (4, 14),
-        [major] => *major <= 4,
-        _ => false,
-    }
-}
-
-/// Get the appropriate Python executable for a given AstrBot version.
-pub fn get_python_for_version(version: &str) -> Result<PathBuf> {
-    let runtime = if requires_python310(version) {
-        RUNTIME_PY310
-    } else {
-        RUNTIME_PY312
-    };
-
-    let dir = get_python_runtime_dir(runtime);
-    let exe = get_python_exe_path(&dir);
-    if exe.exists() {
-        Ok(exe)
-    } else {
-        Err(AppError::python_not_installed())
-    }
-}
-
-/// Install unified Python component (3.10 + 3.12).
-pub(super) async fn install_component(
-    client: &Client,
-    app_handle: Option<&AppHandle>,
-) -> Result<String> {
-    if is_component_installed() {
-        return Ok("Python 已安装".to_string());
-    }
-    let installed = install_missing_runtimes(client, app_handle).await?;
-    if installed.is_empty() {
-        Ok("Python 已安装".to_string())
-    } else {
-        Ok(format!("已安装 Python: {}", installed.join(", ")))
-    }
-}
-
-/// Uninstall unified Python component (3.10 + 3.12).
-pub(super) fn uninstall_component() -> Result<String> {
-    let py310_dir = get_python_runtime_dir(RUNTIME_PY310);
-    let py312_dir = get_python_runtime_dir(RUNTIME_PY312);
-
-    let mut removed = Vec::new();
-    for dir in [&py310_dir, &py312_dir] {
-        if dir.exists() {
-            std::fs::remove_dir_all(dir)
-                .map_err(|e| AppError::io(format!("Failed to remove Python runtime: {}", e)))?;
-            removed.push(
-                dir.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-            );
+impl PythonRuntime {
+    fn component_id(self) -> ComponentId {
+        match self {
+            Self::Py310 => ComponentId::PythonCompat,
+            Self::Py312 => ComponentId::Python,
         }
     }
 
-    if removed.is_empty() {
-        Ok("Python 组件未安装".to_string())
-    } else {
-        Ok(format!("已卸载 Python: {}", removed.join(", ")))
+    fn dir(self) -> PathBuf {
+        get_python_runtime_dir(match self {
+            Self::Py310 => "py310",
+            Self::Py312 => "py312",
+        })
+    }
+
+    fn operation_lock(self) -> &'static Mutex<()> {
+        static PY310: Mutex<()> = Mutex::const_new(());
+        static PY312: Mutex<()> = Mutex::const_new(());
+
+        match self {
+            Self::Py310 => &PY310,
+            Self::Py312 => &PY312,
+        }
+    }
+
+    pub(super) fn is_installed(self) -> bool {
+        get_python_exe_path(&self.dir()).is_file()
+    }
+
+    pub(super) async fn install(
+        self,
+        client: &Client,
+        app_handle: Option<&AppHandle>,
+    ) -> Result<String> {
+        let _guard = self.operation_lock().lock().await;
+        if self.is_installed() {
+            return Ok(format!("{} 已安装", self.component_id().display_name()));
+        }
+
+        let version = self.download(client, app_handle).await?;
+        Ok(format!("已安装 Python {}", version))
+    }
+
+    pub(super) fn uninstall(self) -> Result<String> {
+        let _guard = self.operation_lock().blocking_lock();
+        let name = self.component_id().display_name();
+        match std::fs::remove_dir_all(self.dir()) {
+            Ok(()) => Ok(format!("已卸载 {}", name)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(format!("{} 未安装", name)),
+            Err(e) => Err(AppError::io(format!("Failed to remove {}: {}", name, e))),
+        }
+    }
+
+    pub(super) async fn reinstall(
+        self,
+        client: &Client,
+        app_handle: Option<&AppHandle>,
+    ) -> Result<String> {
+        let _guard = self.operation_lock().lock().await;
+        let version = self.download(client, app_handle).await?;
+        Ok(format!("已重新安装 Python {}", version))
+    }
+
+    async fn download(self, client: &Client, app_handle: Option<&AppHandle>) -> Result<String> {
+        let major_version = match self {
+            Self::Py310 => "3.10",
+            Self::Py312 => "3.12",
+        };
+        install_python_version(
+            client,
+            major_version,
+            &self.dir(),
+            self.component_id().as_str(),
+            app_handle,
+        )
+        .await
     }
 }
 
-/// Reinstall unified Python component (3.10 + 3.12).
-pub(super) async fn reinstall_component(
-    client: &Client,
-    app_handle: Option<&AppHandle>,
-) -> Result<String> {
-    let py310_dir = get_python_runtime_dir(RUNTIME_PY310);
-    let py312_dir = get_python_runtime_dir(RUNTIME_PY312);
+/// AstrBot v4.14.7 introduced the Python 3.12 requirement.
+fn runtime_for_version(version: &str) -> PythonRuntime {
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let mut parts = version
+        .split(['.', '-', '+'])
+        .map_while(|part| part.parse::<u32>().ok());
+    let Some(major) = parts.next() else {
+        return PythonRuntime::Py312;
+    };
+    let minor = parts.next().unwrap_or_default();
+    let patch = parts.next().unwrap_or_default();
 
-    if py310_dir.exists() {
-        std::fs::remove_dir_all(&py310_dir)
-            .map_err(|e| AppError::io(format!("Failed to clean Python 3.10 runtime: {}", e)))?;
+    if (major, minor, patch) <= (4, 14, 6) {
+        PythonRuntime::Py310
+    } else {
+        PythonRuntime::Py312
     }
-    if py312_dir.exists() {
-        std::fs::remove_dir_all(&py312_dir)
-            .map_err(|e| AppError::io(format!("Failed to clean Python 3.12 runtime: {}", e)))?;
+}
+
+/// Get the managed Python executable required by the given AstrBot version.
+pub fn get_python_for_version(version: &str) -> Result<PathBuf> {
+    let runtime = runtime_for_version(version);
+    let executable = get_python_exe_path(&runtime.dir());
+    match std::fs::metadata(&executable) {
+        Ok(metadata) if metadata.is_file() => return Ok(executable),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(AppError::io(format!(
+                "Failed to access Python executable {:?}: {}",
+                executable, e
+            )));
+        }
+        _ => {}
     }
 
-    let installed = install_missing_runtimes(client, app_handle).await?;
-    Ok(format!("已重新安装 Python: {}", installed.join(", ")))
+    let component = runtime.component_id();
+    Err(AppError::python_not_installed(
+        component.as_str(),
+        component.display_name(),
+    ))
 }
 
 pub async fn pip_install_requirements(
@@ -177,9 +202,8 @@ pub async fn pip_install_requirements(
     Ok(())
 }
 
-/// Create a virtual environment using the appropriate Python for the version.
-pub async fn create_venv(venv_dir: &Path, version: &str) -> Result<()> {
-    let python_exe = get_python_for_version(version)?;
+/// Create a virtual environment using the selected Python executable.
+pub async fn create_venv(venv_dir: &Path, python_exe: &Path) -> Result<()> {
     let venv_dir_arg = venv_dir
         .to_str()
         .ok_or_else(|| AppError::python(format!("venv path is not valid UTF-8: {:?}", venv_dir)))?
@@ -195,7 +219,7 @@ pub async fn create_venv(venv_dir: &Path, version: &str) -> Result<()> {
             .map_err(|e| AppError::python(format!("Failed to remove corrupted venv: {}", e)))?;
     }
 
-    let mut cmd = Command::new(&python_exe);
+    let mut cmd = Command::new(python_exe);
 
     #[cfg(target_os = "windows")]
     {
@@ -225,37 +249,12 @@ pub async fn create_venv(venv_dir: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_runtime_installed(runtime: &str) -> bool {
-    let dir = get_python_runtime_dir(runtime);
-    let exe = get_python_exe_path(&dir);
-    exe.exists()
-}
-
-async fn install_missing_runtimes(
-    client: &Client,
-    app_handle: Option<&AppHandle>,
-) -> Result<Vec<String>> {
-    let mut versions = Vec::new();
-
-    if !is_runtime_installed(RUNTIME_PY310) {
-        let target_dir = get_python_runtime_dir(RUNTIME_PY310);
-        let version = install_python_version(client, "3.10", &target_dir, app_handle).await?;
-        versions.push(version);
-    }
-    if !is_runtime_installed(RUNTIME_PY312) {
-        let target_dir = get_python_runtime_dir(RUNTIME_PY312);
-        let version = install_python_version(client, "3.12", &target_dir, app_handle).await?;
-        versions.push(version);
-    }
-
-    Ok(versions)
-}
-
 /// Download and install a specific Python version to the given directory.
 async fn install_python_version(
     client: &Client,
     major_version: &str,
     target_dir: &std::path::Path,
+    progress_id: &'static str,
     app_handle: Option<&AppHandle>,
 ) -> Result<String> {
     let (url, python_version) = match load_config() {
@@ -284,7 +283,7 @@ async fn install_python_version(
         target_dir,
         &archive_path,
         ArchiveFormat::TarGz,
-        "python",
+        progress_id,
         app_handle,
     )
     .await?;
@@ -454,5 +453,28 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{runtime_for_version, ComponentId};
+
+    #[test]
+    fn selects_component_for_astrbot_version() {
+        for version in ["v3.5.0", "4.14", "v4.14.6", "v4.14.6+build.1"] {
+            assert_eq!(
+                runtime_for_version(version).component_id(),
+                ComponentId::PythonCompat,
+                "{version}"
+            );
+        }
+        for version in ["4.14.7", "v4.14.7-beta.1", "v4.15.0", "v5.0.0"] {
+            assert_eq!(
+                runtime_for_version(version).component_id(),
+                ComponentId::Python,
+                "{version}"
+            );
+        }
     }
 }

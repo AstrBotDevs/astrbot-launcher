@@ -210,7 +210,7 @@ pub(crate) fn get_component_dir(dir_name: &str) -> PathBuf {
     get_components_dir().join(dir_name)
 }
 
-/// Get Python runtime directory under the unified python component.
+/// Get a Python runtime directory under the shared Python storage directory.
 pub(crate) fn get_python_runtime_dir(runtime: &str) -> PathBuf {
     get_component_dir("python").join(runtime)
 }

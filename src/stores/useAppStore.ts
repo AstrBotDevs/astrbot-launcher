@@ -57,8 +57,13 @@ const KNOWN_COMPONENTS: ReadonlyArray<
 > = [
   {
     id: 'python',
-    display_name: 'Python',
-    description: 'Python 3.10 / 3.12 运行时',
+    display_name: 'Python 3.12',
+    description: 'AstrBot v4.14.7 及更新版本所需的运行时',
+  },
+  {
+    id: 'python_compat',
+    display_name: 'Python 3.10',
+    description: 'AstrBot v4.14.6 及更早版本所需的运行时',
   },
   {
     id: 'nodejs',
