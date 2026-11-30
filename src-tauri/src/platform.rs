@@ -20,9 +20,9 @@ pub fn get_python_arch_target() -> Result<&'static str, String> {
 pub const PYTHON310_VERSION: &str = "3.10.22";
 const PYTHON310_RELEASE: &str = "20261009";
 
-/// Per-tag mainland mirror of python-build-standalone releases (NJU).
+/// Per-tag mainland mirror of python-build-standalone releases (Alibaba Cloud).
 const PYTHON310_MIRROR_ROOT: &str =
-    "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/";
+    "https://mirrors.aliyun.com/github/releases/astral-sh/python-build-standalone/";
 
 /// File name of the final Python 3.10 build for the current platform, shared
 /// by the GitHub URL and the mainland mirror URL.
@@ -133,7 +133,10 @@ mod tests {
 
         assert_eq!(mirror_version, PYTHON310_VERSION);
         assert_eq!(github_version, PYTHON310_VERSION);
-        assert!(mirror_url.ends_with(&format!("/{PYTHON310_RELEASE}/{file_name}")));
+        assert_eq!(
+            mirror_url,
+            format!("https://mirrors.aliyun.com/github/releases/astral-sh/python-build-standalone/{PYTHON310_RELEASE}/{file_name}")
+        );
         assert!(github_url.ends_with(&format!(
             "/releases/download/{PYTHON310_RELEASE}/{file_name}"
         )));

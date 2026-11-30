@@ -305,8 +305,7 @@ async fn find_mainland_python_asset(
     major_version: &str,
 ) -> Result<(String, String)> {
     // The latest-only mirror no longer carries Python 3.10. Download its final
-    // build from NJU's per-tag mirror instead of tunneling through gh-proxy,
-    // which is too slow to finish before the download timeout.
+    // build from the mainland mirror's fixed release directory.
     if major_version == "3.10" {
         return get_python310_mainland_asset().map_err(AppError::python);
     }
