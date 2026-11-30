@@ -153,8 +153,14 @@ impl AppError {
         Self::with_detail(ErrorKind::Python, message)
     }
 
-    pub fn python_not_installed() -> Self {
-        Self::new(ErrorKind::PythonNotInstalled, HashMap::new())
+    pub fn python_not_installed(component_id: &str, component_name: &str) -> Self {
+        Self::new(
+            ErrorKind::PythonNotInstalled,
+            HashMap::from([
+                ("component_id".to_string(), component_id.to_string()),
+                ("component_name".to_string(), component_name.to_string()),
+            ]),
+        )
     }
 
     pub fn process(message: impl Into<String>) -> Self {

@@ -189,7 +189,7 @@ async fn do_install_nodejs(client: &Client, app_handle: Option<&AppHandle>) -> R
         &target_dir,
         &archive_path,
         archive_format,
-        // Must match frontend component id (ComponentId::Nodejs.dir_name() == "nodejs").
+        // Must match frontend component id (ComponentId::Nodejs.as_str() == "nodejs").
         "nodejs",
         app_handle,
     )

@@ -4,15 +4,17 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentId {
     Python,
+    PythonCompat,
     Nodejs,
     UV,
 }
 
 impl ComponentId {
-    /// Directory name under `components/`.
-    pub fn dir_name(self) -> &'static str {
+    /// Component identifier used by commands, snapshots, and progress events.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Python => "python",
+            Self::PythonCompat => "python_compat",
             Self::Nodejs => "nodejs",
             Self::UV => "uv",
         }
@@ -21,7 +23,8 @@ impl ComponentId {
     /// Human-readable display name.
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Python => "Python",
+            Self::Python => "Python 3.12",
+            Self::PythonCompat => "Python 3.10",
             Self::Nodejs => "Node.js (LTS)",
             Self::UV => "uv",
         }
@@ -31,6 +34,7 @@ impl ComponentId {
     pub fn from_str_id(s: &str) -> Option<Self> {
         match s {
             "python" => Some(Self::Python),
+            "python_compat" => Some(Self::PythonCompat),
             "nodejs" => Some(Self::Nodejs),
             "uv" => Some(Self::UV),
             _ => None,

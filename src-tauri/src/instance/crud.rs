@@ -7,6 +7,7 @@ use super::deploy::{
 };
 use super::types::{CmdConfig, InstanceStatus};
 use crate::backup::{create_backup, find_pending_auto_backup, restore_data_to_instance};
+use crate::component::get_python_for_version;
 use crate::config::{
     load_manifest, with_manifest_mut, AppManifest, InstanceConfig, DEFAULT_INSTANCE_HOST,
 };
@@ -239,6 +240,7 @@ pub async fn update_instance(
     }
 
     if let Some(ref new_version) = new_version {
+        get_python_for_version(new_version)?;
         log::info!(
             "Updating instance {} to version {}",
             instance_id,

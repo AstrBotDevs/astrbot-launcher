@@ -384,15 +384,9 @@ export default function Dashboard() {
 
   const handleStart = useCallback(
     async (id: string) => {
-      const { instances: latestInstances, components } = useAppStore.getState();
+      const { instances: latestInstances } = useAppStore.getState();
       const instance = latestInstances.find((i) => i.id === id);
       if (!instance) return;
-
-      const python = components.find((c) => c.id === 'python');
-      if (!python?.installed) {
-        message.warning('请先在版本页面下载 Python 组件');
-        return;
-      }
 
       startDeploy(instance.name, 'start');
 

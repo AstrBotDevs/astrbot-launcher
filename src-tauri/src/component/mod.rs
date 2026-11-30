@@ -18,10 +18,11 @@ use crate::utils::paths::{get_component_dir, get_node_exe_path, get_nodejs_shim_
 
 pub use node_shim::generate_shims;
 pub use nodejs::build_nodejs_env_vars;
-pub use python::{create_venv, pip_install_requirements};
+pub use python::{create_venv, get_python_for_version, pip_install_requirements};
 pub use types::{ComponentId, ComponentsSnapshot};
 pub use uv::{clear_uv_cache, is_uv_installed, uv_sync};
 
+use python::PythonRuntime;
 use types::ComponentStatus;
 
 /// Build a snapshot of all component statuses.
@@ -31,7 +32,7 @@ pub fn build_components_snapshot() -> ComponentsSnapshot {
         .map(|descriptor| {
             let id = descriptor.id;
             ComponentStatus {
-                id: id.dir_name().to_string(),
+                id: id.as_str().to_string(),
                 installed: (descriptor.is_installed)(),
                 display_name: id.display_name().to_string(),
                 description: descriptor.description.to_string(),
@@ -50,7 +51,8 @@ pub async fn install_component(
 ) -> Result<String> {
     log::info!("Installing component {:?}", id);
     let result = match id {
-        ComponentId::Python => python::install_component(client, app_handle).await,
+        ComponentId::Python => PythonRuntime::Py312.install(client, app_handle).await,
+        ComponentId::PythonCompat => PythonRuntime::Py310.install(client, app_handle).await,
         ComponentId::Nodejs => nodejs::install_nodejs(client, app_handle).await,
         ComponentId::UV => uv::install_uv(client, app_handle).await,
     };
@@ -67,7 +69,8 @@ pub async fn install_component(
 pub fn uninstall_component(id: ComponentId) -> Result<String> {
     log::info!("Uninstalling component {:?}", id);
     let result = match id {
-        ComponentId::Python => python::uninstall_component(),
+        ComponentId::Python => PythonRuntime::Py312.uninstall(),
+        ComponentId::PythonCompat => PythonRuntime::Py310.uninstall(),
         ComponentId::Nodejs => nodejs::uninstall_nodejs(),
         ComponentId::UV => uv::uninstall_uv(),
     };
@@ -87,7 +90,8 @@ pub async fn reinstall_component(
     app_handle: Option<&AppHandle>,
 ) -> Result<String> {
     match id {
-        ComponentId::Python => python::reinstall_component(client, app_handle).await,
+        ComponentId::Python => PythonRuntime::Py312.reinstall(client, app_handle).await,
+        ComponentId::PythonCompat => PythonRuntime::Py310.reinstall(client, app_handle).await,
         ComponentId::Nodejs => nodejs::reinstall_nodejs(client, app_handle).await,
         ComponentId::UV => uv::reinstall_uv(client, app_handle).await,
     }
