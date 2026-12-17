@@ -153,11 +153,20 @@ pub(crate) fn ensure_target_not_locked(target_files: &LockCheckFiles) -> Result<
     };
     let mut errors = Vec::new();
     if let Err(e) = query {
-        errors.push(e.to_string());
+        let error = e.to_string();
+        if !max_sessions {
+            detail.push('：');
+            detail.push_str(&error);
+        }
+        errors.push(error);
     }
     if let Some(error) = long_path_error {
         log::warn!("Failed to check long path: {}", error);
-        detail.push('：');
+        detail.push(if max_sessions || errors.is_empty() {
+            '：'
+        } else {
+            '；'
+        });
         detail.push_str(&error);
         errors.push(error);
     }
