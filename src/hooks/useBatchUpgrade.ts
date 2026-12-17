@@ -214,7 +214,6 @@ export function useBatchUpgrade(releases: GitHubRelease[]) {
 
       await runUpgrade(instances);
     } catch (error) {
-      handleApiError(error);
       setState((prev) => ({
         ...prev,
         phase: 'error',

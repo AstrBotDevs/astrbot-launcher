@@ -101,7 +101,7 @@ export function BatchUpgradeModal({
         <Space direction="vertical" style={{ width: '100%' }}>
           <Typography.Text type="warning">
             <WarningOutlined style={{ marginRight: 8 }} />
-            检测到以下实例存在可能被占用的文件，继续更新可能导致数据损坏：
+            以下实例的文件占用检测未能完成，继续更新可能导致数据损坏：
           </Typography.Text>
           <ul style={{ margin: 0, paddingLeft: 20, maxHeight: 200, overflow: 'auto' }}>
             {lockCheckItems.map((item) => (
