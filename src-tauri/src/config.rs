@@ -6,7 +6,7 @@ use redb::{Database, ReadableDatabase as _, ReadableTable as _, TableDefinition}
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
-use crate::utils::paths::{data_db_path, ensure_data_dirs};
+use crate::utils::paths::{data_db_path, ensure_data_dirs, get_version_zip_path};
 
 static CONFIG_DB: OnceCell<Database> = OnceCell::new();
 const CONFIG_TABLE: TableDefinition<u8, &[u8]> = TableDefinition::new("app_config");
@@ -207,7 +207,12 @@ fn load_or_init_manifest_value() -> Result<AppManifest> {
             .map(|raw| deserialize_value::<AppManifest>(raw.value()))
     };
 
-    if let Some(Ok(manifest)) = stored {
+    if let Some(Ok(mut manifest)) = stored {
+        for installed in &mut manifest.installed_versions {
+            installed.zip_path = get_version_zip_path(&installed.version)
+                .to_string_lossy()
+                .into_owned();
+        }
         return Ok(manifest);
     }
 
