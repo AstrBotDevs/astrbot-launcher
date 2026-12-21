@@ -14,6 +14,7 @@ use crate::error::{AppError, Result};
 use crate::network_config;
 use crate::utils::paths::{get_instance_core_dir, get_instance_venv_dir, get_venv_python};
 use crate::utils::validation::validate_instance_id;
+use crate::validation::resolve_version_zip_path;
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -86,14 +87,16 @@ async fn deploy_instance_with_version_impl(
     );
 
     let manifest = load_manifest()?;
-    let installed = manifest
+    if !manifest
         .installed_versions
         .iter()
-        .find(|v| v.version == version)
-        .ok_or_else(|| AppError::version_not_found(version))?;
+        .any(|v| v.version == version)
+    {
+        return Err(AppError::version_not_found(version));
+    }
     let python = component::get_python_for_version(version)?;
 
-    let zip_path = std::path::PathBuf::from(&installed.zip_path);
+    let zip_path = resolve_version_zip_path(version)?;
     if !zip_path.exists() {
         log::error!("Version zip not found: {:?}", zip_path);
         return Err(AppError::io(format!(
@@ -118,7 +121,17 @@ async fn deploy_instance_with_version_impl(
     }
 
     let venv_python = get_venv_python(&venv_dir);
-    if !venv_python.exists() {
+    if !venv_python.exists() || is_venv_stale(&venv_dir, &python) {
+        if venv_dir.exists() {
+            log::warn!(
+                "Instance {} venv is invalid or points to a stale Python home, recreating {:?}",
+                instance_id,
+                venv_dir
+            );
+            fs::remove_dir_all(&venv_dir).map_err(|e| {
+                AppError::io(format!("Failed to remove stale venv {:?}: {}", venv_dir, e))
+            })?;
+        }
         emit_progress(app_handle, instance_id, "venv", "正在创建虚拟环境...", 40);
         component::create_venv(&venv_dir, &python).await?;
         emit_progress(app_handle, instance_id, "venv", "虚拟环境创建完成", 50);
@@ -149,12 +162,14 @@ pub async fn repair_instance(
         .ok_or_else(|| AppError::instance_not_found(instance_id))?
         .version
         .clone();
-    let installed = manifest
+    if !manifest
         .installed_versions
         .iter()
-        .find(|v| v.version == version)
-        .ok_or_else(|| AppError::version_not_found(&version))?;
-    let zip_path = PathBuf::from(&installed.zip_path);
+        .any(|v| v.version == version)
+    {
+        return Err(AppError::version_not_found(&version));
+    }
+    let zip_path = resolve_version_zip_path(&version)?;
     if !zip_path.exists() {
         return Err(AppError::io(format!(
             "Version zip file not found: {:?}",
@@ -726,10 +741,86 @@ fn webui_version_file(dist_dir: &Path) -> PathBuf {
     dist_dir.join("assets").join("version")
 }
 
+fn is_venv_stale(venv_dir: &Path, python: &Path) -> bool {
+    let Ok(cfg) = fs::read_to_string(venv_dir.join("pyvenv.cfg")) else {
+        return true;
+    };
+    let Some(home) = cfg.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "home").then_some(value.trim())
+    }) else {
+        return true;
+    };
+    let home_path = Path::new(home);
+    if !home_path.is_dir() {
+        return true;
+    }
+
+    let expected_raw = python.parent();
+    let expected_canonical = fs::canonicalize(python)
+        .ok()
+        .and_then(|resolved| resolved.parent().map(Path::to_path_buf));
+    let home_canonical = fs::canonicalize(home_path).ok();
+
+    let matches_dir = |expected: &Path| {
+        home_path == expected
+            || match (&home_canonical, fs::canonicalize(expected).ok()) {
+                (Some(a), Some(b)) => a == &b,
+                _ => false,
+            }
+    };
+
+    !(expected_raw.is_some_and(matches_dir)
+        || expected_canonical.as_deref().is_some_and(matches_dir))
+}
+
 fn versions_match(installed: &str, target: &str) -> bool {
     installed.trim().eq_ignore_ascii_case(target.trim())
         || installed
             .trim()
             .trim_start_matches(['v', 'V'])
             .eq_ignore_ascii_case(target.trim().trim_start_matches(['v', 'V']))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn venv_stale_detection_handles_matching_missing_and_relocated_homes() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("astrbot-venv-test-{}", uuid::Uuid::new_v4()));
+        let python_dir = root.join("new_python");
+        let old_python_dir = root.join("old_python");
+        let venv_dir = root.join("venv");
+        fs::create_dir_all(&python_dir)?;
+        fs::create_dir_all(&old_python_dir)?;
+        fs::create_dir_all(&venv_dir)?;
+
+        let python_exe = python_dir.join("python");
+        fs::write(&python_exe, b"")?;
+
+        // Missing pyvenv.cfg -> stale
+        assert!(is_venv_stale(&venv_dir, &python_exe));
+
+        // Matching home -> healthy
+        fs::write(
+            venv_dir.join("pyvenv.cfg"),
+            format!("home = {}\n", python_dir.display()),
+        )?;
+        assert!(!is_venv_stale(&venv_dir, &python_exe));
+
+        // Relocated to another existing dir -> stale
+        fs::write(
+            venv_dir.join("pyvenv.cfg"),
+            format!("home = {}\n", old_python_dir.display()),
+        )?;
+        assert!(is_venv_stale(&venv_dir, &python_exe));
+
+        // Deleted old dir -> stale
+        fs::remove_dir_all(&old_python_dir)?;
+        assert!(is_venv_stale(&venv_dir, &python_exe));
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
 }
