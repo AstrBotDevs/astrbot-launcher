@@ -1,0 +1,21 @@
+[package]
+name = "astr-cli-lib-e2e"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Library-only end-to-end tests for astr-cli-lib"
+license = "MIT"
+
+[dependencies]
+astr-cli-lib = { path = "../astr-cli-lib", features = ["launcher-import"] }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+astr-test-support = { path = "../astr-test-support" }
+redb = { workspace = true }
+tempfile = "3.27.0"
+zip = { workspace = true }
+
+[lints]
+workspace = true

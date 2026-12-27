@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime, MainThreadBound};
-use objc2::{rc::Retained, MainThreadMarker};
+use objc2::{MainThreadMarker, rc::Retained};
 use objc2_app_kit::{NSWindow, NSWindowDidExitFullScreenNotification, NSWindowStyleMask};
 use objc2_foundation::{NSNotification, NSNotificationCenter};
 

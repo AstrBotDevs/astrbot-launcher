@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Modal, Space, Typography } from 'antd';
-import { exit } from '@tauri-apps/plugin-process';
 import { api } from '../api';
 import { handleApiError } from '../utils';
 import type { DataDirChangeResult } from '../types';
@@ -35,7 +34,9 @@ export function DataDirMigrationModal({ change, onExitFailed }: DataDirMigration
   const handleExit = async () => {
     setExiting(true);
     try {
-      await exit(0);
+      // Graceful exit coordinated by the backend lifecycle owner: tracked
+      // instances are persisted and child processes are stopped first.
+      await api.requestAppExit();
     } catch (error) {
       handleApiError(error, '退出应用失败');
       onExitFailed();
@@ -45,7 +46,7 @@ export function DataDirMigrationModal({ change, onExitFailed }: DataDirMigration
   return (
     <Modal
       open
-      title="数据目录已更改"
+      title="数据目录更改已保存"
       closable={false}
       maskClosable={false}
       keyboard={false}
@@ -64,7 +65,7 @@ export function DataDirMigrationModal({ change, onExitFailed }: DataDirMigration
       <Alert
         type="warning"
         showIcon
-        message="新数据目录将在下次启动时生效，请先手动迁移数据"
+        message="新数据目录将在下次启动时生效，当前会话仍使用旧目录"
         description="更改数据目录不会自动迁移现有数据。请按以下步骤操作，以免实例、版本等数据无法显示："
         style={{ marginBottom: 16 }}
       />
@@ -74,7 +75,7 @@ export function DataDirMigrationModal({ change, onExitFailed }: DataDirMigration
           2. 将旧数据目录中的全部内容（包括 data.redb、instances、versions、 components、backups
           等）移动到新数据目录；
         </Text>
-        <Text>3. 重新启动 AstrBot Launcher。</Text>
+        <Text>3. 重新启动 AstrBot Launcher，新数据目录随即生效。</Text>
       </Space>
       <Space direction="vertical" size="small" style={{ width: '100%', marginTop: 16 }}>
         <Space wrap>

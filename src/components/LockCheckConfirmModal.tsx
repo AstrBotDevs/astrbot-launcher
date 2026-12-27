@@ -24,7 +24,7 @@ export function LockCheckConfirmModal<TPayload>({
       content={
         <>
           <p>{state?.detail}</p>
-          {state?.lockingProcesses?.length ? (
+          {state?.mode === 'locked' && state.lockingProcesses.length > 0 ? (
             <div>
               <p>检测到以下进程正在占用目标路径:</p>
               {state.lockingProcesses.map((process, index) => (

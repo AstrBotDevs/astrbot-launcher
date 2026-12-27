@@ -3,16 +3,14 @@ import type { TableColumnsType } from 'antd';
 import { InstanceActions } from '../components/InstanceActions';
 import { InstanceStatusTag } from '../components/InstanceStatusTag';
 import { OPERATION_KEYS } from '../constants';
-import type { DeployProgress, InstanceStatus } from '../types';
-import { isInstanceDeploying } from '../utils';
+import type { InstanceStatus } from '../types';
 
 interface DashboardColumnsOptions {
-  deployProgress: DeployProgress | null;
+  deployments: ReadonlyMap<string, string>;
   instanceUpdateMap: Record<string, boolean>;
   latestVersion: string | null;
-  operations: Record<string, boolean>;
-  initialized: boolean;
-  loading: boolean;
+  operations: Record<string, number>;
+  dataReady: boolean;
   deleteOpen: boolean;
   instanceToDeleteId?: string;
   onStart: (id: string) => void;
@@ -27,12 +25,11 @@ interface DashboardColumnsOptions {
 }
 
 export function buildDashboardColumns({
-  deployProgress,
+  deployments,
   instanceUpdateMap,
   latestVersion,
   operations,
-  initialized,
-  loading,
+  dataReady,
   deleteOpen,
   instanceToDeleteId,
   onStart,
@@ -45,6 +42,10 @@ export function buildDashboardColumns({
   onViewLogs,
   onUpgrade,
 }: DashboardColumnsOptions): TableColumnsType<InstanceStatus> {
+  const isBusy = (record: InstanceStatus) =>
+    deployments.has(record.id) ||
+    Boolean(operations[OPERATION_KEYS.instance(record.id)]) ||
+    record.busy;
   return [
     {
       title: '名称',
@@ -57,9 +58,9 @@ export function buildDashboardColumns({
       title: '状态',
       dataIndex: 'state',
       key: 'state',
-      width: 120,
+      width: 130,
       render: (_: string, record: InstanceStatus) => (
-        <InstanceStatusTag instance={record} deployProgress={deployProgress} />
+        <InstanceStatusTag instance={record} deployment={deployments.get(record.id)} />
       ),
     },
     {
@@ -78,14 +79,15 @@ export function buildDashboardColumns({
       key: 'version',
       width: 120,
       render: (version: string, record: InstanceStatus) => {
+        const upgrading = isBusy(record);
         const upgradable = instanceUpdateMap[record.id] && latestVersion;
-        const upgrading = operations[OPERATION_KEYS.instance(record.id)] || false;
-
         return (
           <Space size={4}>
             <span>{version}</span>
             {upgradable && (
-              <Tooltip title={upgrading ? '更新中...' : `点击升级到最新版本: ${latestVersion}`}>
+              <Tooltip
+                title={upgrading ? '实例正在使用中' : `点击升级到最新版本: ${latestVersion}`}
+              >
                 <Tag
                   color="blue"
                   style={{
@@ -108,14 +110,11 @@ export function buildDashboardColumns({
       key: 'action',
       width: 320,
       render: (_: unknown, record: InstanceStatus) => {
-        const deploying = isInstanceDeploying(record.id, deployProgress);
-
         return (
           <InstanceActions
             instance={record}
-            loading={operations[OPERATION_KEYS.instance(record.id)] || false}
-            snapshotReady={initialized && !loading}
-            isDeploying={deploying}
+            loading={isBusy(record)}
+            dataReady={dataReady}
             isDeleting={deleteOpen && instanceToDeleteId === record.id}
             onStart={onStart}
             onStop={onStop}

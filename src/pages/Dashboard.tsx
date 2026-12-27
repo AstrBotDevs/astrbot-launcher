@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useMemo } from 'react';
+import { useState, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   Button,
@@ -16,18 +16,34 @@ import {
 import { PlusOutlined, UpOutlined } from '@ant-design/icons';
 import { api } from '../api';
 import { message } from '../antdStatic';
-import type { InstanceStatus, GitHubRelease } from '../types';
+import type { InstanceStatus } from '../types';
 import { SKIP_OPERATION, useOperationRunner } from '../hooks/useOperationRunner';
 import { findLatestOrSkip } from '../hooks/operationGuards';
 import { useLockCheckModal } from '../hooks/useLockCheckModal';
 import { useAppStore } from '../stores';
-import { DeployProgressModal } from '../components/DeployProgressModal';
+import {
+  useConfig,
+  useInstanceSnapshot,
+  useLatestStableVersion,
+  useInstanceUpdateMap,
+  useReleases,
+  useVersions,
+} from '../hooks/useResources';
+import {
+  INSTANCE_POLL_INTERVAL_MS,
+  INSTANCE_TRANSITION_POLL_INTERVAL_MS,
+  invalidateLauncherState,
+  RESOURCE_KEYS,
+} from '../queryClient';
+import { enqueueInstall, enqueueUpgrade } from '../utils/opQueue';
+import { withDeployment } from '../stores/useAppStore';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { EditInstanceModal } from '../components/EditInstanceModal';
 import { LockCheckConfirmModal } from '../components/LockCheckConfirmModal';
-import { BatchUpgradeModal } from '../components/BatchUpgradeModal';
 import { PageHeader } from '../components/PageHeader';
+import { DaemonStatusIndicator } from '../components/DaemonStatusIndicator';
 import { handleApiError, getErrorMessage } from '../utils';
+import { BUILTIN_INSTANCE_ID } from '../utils/instanceStatus';
 import { STATUS_MESSAGES, OPERATION_KEYS } from '../constants';
 import { buildDashboardColumns } from './dashboardColumns';
 import { useBatchUpgrade } from '../hooks/useBatchUpgrade';
@@ -37,40 +53,50 @@ type InstanceActionOptions<T> = {
   action: (id: string) => Promise<T>;
   successMessage: (result: T) => string;
   precheck?: (instance: InstanceStatus) => boolean;
-  onSkipped?: () => void;
-  onError?: () => void;
 };
 
 type PendingUpgradeEdit = {
   instanceId: string;
-  name: string;
+  name?: string;
   version: string;
-  host: string;
-  port: number;
-  checkUpdateEnabled: boolean;
+  host?: string;
+  port?: number;
+  checkUpdateEnabled?: boolean;
 };
 
 export default function Dashboard() {
   const navigate = useNavigate();
 
-  const instances = useAppStore((s) => s.instances);
-  const versions = useAppStore((s) => s.versions);
-  const config = useAppStore((s) => s.config);
-  const loading = useAppStore((s) => s.loading);
-  const initialized = useAppStore((s) => s.initialized);
-  const rebuildSnapshotFromDisk = useAppStore((s) => s.rebuildSnapshotFromDisk);
-  const operations = useAppStore((s) => s.operations);
-  const deployState = useAppStore((s) => s.deployState);
-  const startDeploy = useAppStore((s) => s.startDeploy);
-  const closeDeploy = useAppStore((s) => s.closeDeploy);
-  const { runOperation } = useOperationRunner();
+  const {
+    data: snapshot,
+    isLoading: instancesLoading,
+    isFetching: instancesFetching,
+    isError: instancesError,
+    error: instancesQueryError,
+    refetch: refetchInstances,
+  } = useInstanceSnapshot({
+    // Start/stop/restart transitions settle far faster than the default
+    // cadence; tighten polling while ANY row is mid-transition so buttons
+    // unlock promptly, then relax back to the normal interval. The previous
+    // snapshot drives the interval, which only takes effect on the next
+    // cycle — no extra probe fires just because the interval changed.
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      const rows = data?.instances;
+      if (rows?.some((i) => i.state === 'starting' || i.state === 'stopping' || i.busy)) {
+        return INSTANCE_TRANSITION_POLL_INTERVAL_MS;
+      }
+      return INSTANCE_POLL_INTERVAL_MS;
+    },
+  });
+  const instances = useMemo(() => snapshot?.instances ?? [], [snapshot]);
+  const daemonHealth = snapshot?.daemon;
+  const { data: versions = [] } = useVersions();
+  const { data: config } = useConfig();
 
-  // Derived deploy values
-  const deployProgress = deployState?.progress ?? null;
-  const deployType = deployState?.deployType ?? null;
-  const deployingInstanceName = deployState?.instanceName ?? '';
-  const isDeployModalOpen =
-    deployState !== null && (deployProgress !== null || deployState.deployType === 'start');
+  const operations = useAppStore((s) => s.operations);
+  const deployments = useAppStore((s) => s.deployments);
+  const { runOperation } = useOperationRunner();
 
   // Modal states (local — UI only)
   const [createOpen, setCreateOpen] = useState(false);
@@ -89,97 +115,22 @@ export default function Dashboard() {
   const [createForm] = Form.useForm();
   const selectedCreateVersion = Form.useWatch('version', createForm);
 
-  // Version update hints
-  const [latestVersion, setLatestVersion] = useState<string | null>(null);
-  const [instanceUpdateMap, setInstanceUpdateMap] = useState<Record<string, boolean>>({});
-
-  // All available releases (used for creation / editing)
-  const [releases, setReleases] = useState<GitHubRelease[]>([]);
-  const [releasesLoading, setReleasesLoading] = useState(false);
-  const [releasesError, setReleasesError] = useState<string | null>(null);
-  const batchUpgrade = useBatchUpgrade(releases);
-
-  // Stable content-based key to avoid re-running the effect when the instances
-  // array reference changes but the actual items are identical (e.g. after snapshot refresh).
-  const instanceVersionKeys = useMemo(
-    () => instances.map((i) => `${i.id}:${i.version}`).join(','),
-    [instances]
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!config?.check_instance_update || instances.length === 0) {
-      // eslint-disable-next-line react-hooks/set-state-in-effect
-      setLatestVersion(null);
-      setInstanceUpdateMap({});
-      return;
-    }
-
-    void api
-      .fetchReleases()
-      .then(async (releases: GitHubRelease[]) => {
-        if (cancelled) return;
-
-        const stable = releases.find((r) => !r.prerelease);
-        if (!stable) {
-          setLatestVersion(null);
-          setInstanceUpdateMap({});
-          return;
-        }
-
-        const latest = stable.tag_name;
-        const entries = await Promise.all(
-          instances.map(async (inst) => {
-            if (!inst.check_update_enabled) {
-              return [inst.id, false] as const;
-            }
-            const cmp = await api.compareVersions(latest, inst.version);
-            return [inst.id, cmp > 0] as const;
-          })
-        );
-
-        if (!cancelled) {
-          setLatestVersion(latest);
-          setInstanceUpdateMap(Object.fromEntries(entries));
-        }
-      })
-      .catch(() => {
-        // Silently ignore fetch errors
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [config?.check_instance_update, instanceVersionKeys, instances]);
-
-  const fetchReleases = useCallback(async (cancelledRef?: { current: boolean }) => {
-    setReleasesLoading(true);
-    setReleasesError(null);
-    try {
-      const data = await api.fetchReleases();
-      if (!cancelledRef?.current) {
-        setReleases(data);
-      }
-    } catch (error) {
-      if (!cancelledRef?.current) {
-        setReleasesError(getErrorMessage(error) || '获取版本列表失败');
-      }
-    } finally {
-      if (!cancelledRef?.current) {
-        setReleasesLoading(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const cancelled = { current: false };
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    void fetchReleases(cancelled);
-    return () => {
-      cancelled.current = true;
-    };
-  }, [fetchReleases]);
+  // Version update hints — derived from the shared releases query.
+  const {
+    data: releasesData,
+    isLoading: releasesLoading,
+    isError: releasesError,
+    error: releasesQueryError,
+    refetch: refetchReleases,
+  } = useReleases();
+  const releases = useMemo(() => releasesData ?? [], [releasesData]);
+  const releasesErrorMessage = releasesError
+    ? getErrorMessage(releasesQueryError) || '获取版本列表失败'
+    : null;
+  const checkUpdates = Boolean(config?.check_instance_update);
+  const latestVersion = useLatestStableVersion(checkUpdates ? releases : undefined);
+  const instanceUpdateMap = useInstanceUpdateMap(instances, latestVersion, checkUpdates);
+  const openBatchUpgrade = useBatchUpgrade((s) => s.open);
 
   // ========================================
   // Instance Actions
@@ -188,18 +139,17 @@ export default function Dashboard() {
   const handleCreate = useCallback(
     async (values: { name: string; version: string; port?: number }) => {
       await runOperation({
-        key: OPERATION_KEYS.createInstance,
-        reloadBefore: true,
+        invalidate: [RESOURCE_KEYS.instances, RESOURCE_KEYS.versions],
         task: async () => {
-          const { versions: latestVersions } = useAppStore.getState();
-          if (!latestVersions.some((v) => v.version === values.version)) {
+          const latestVersions = await api.listVersions();
+          if (!latestVersions.includes(values.version)) {
             const release = releases.find((r) => r.tag_name === values.version);
             if (!release) {
               message.warning('所选版本不存在，请先刷新后重试');
               return SKIP_OPERATION;
             }
             message.info(`正在下载版本 ${values.version}...`);
-            await api.installVersion(release);
+            await enqueueInstall(values.version, () => api.installVersion(release.tag_name));
           }
 
           await api.createInstance(values.name, values.version, values.port ?? 0);
@@ -220,13 +170,16 @@ export default function Dashboard() {
   const runInstanceEdit = useCallback(
     async (payload: PendingUpgradeEdit, options?: { skipLockCheck?: boolean }) => {
       const skipLockCheck = options?.skipLockCheck ?? false;
-      let deployStarted = false;
+      if (skipLockCheck) closeUpgradeLockModal();
 
       await runOperation({
         key: OPERATION_KEYS.instance(payload.instanceId),
-        reloadBefore: true,
+        invalidate: [RESOURCE_KEYS.instances, RESOURCE_KEYS.versions],
         task: async () => {
-          const { instances: latestInstances, versions: latestVersions } = useAppStore.getState();
+          const [latestInstances, latestVersions] = await Promise.all([
+            api.listInstanceRows(),
+            api.listVersions(),
+          ]);
           const latestInstance = findLatestOrSkip(
             latestInstances,
             (i) => i.id === payload.instanceId,
@@ -238,76 +191,57 @@ export default function Dashboard() {
             return SKIP_OPERATION;
           }
 
-          if (!latestVersions.some((v) => v.version === payload.version)) {
-            const release = releases.find((r) => r.tag_name === payload.version);
-            if (!release) {
-              message.warning('所选版本不存在，请先刷新后重试');
-              return SKIP_OPERATION;
-            }
-            message.info(`正在下载版本 ${payload.version}...`);
-            await api.installVersion(release);
-          }
-
           const versionChanged = payload.version !== latestInstance.version;
-          if (versionChanged && !skipLockCheck) {
-            await api.checkLock({
-              target: 'instance_upgrade',
-              instanceId: latestInstance.id,
-            });
+          const needsDownload = !latestVersions.includes(payload.version);
+          if (needsDownload && !releases.some((r) => r.tag_name === payload.version)) {
+            message.warning('所选版本不存在，请先刷新后重试');
+            return SKIP_OPERATION;
           }
-
-          if (versionChanged) {
-            const cmp = await api.compareVersions(payload.version, latestInstance.version);
-            const deployType = cmp > 0 ? 'upgrade' : 'downgrade';
-            startDeploy(latestInstance.name, deployType);
-            deployStarted = true;
-          }
-
           setEditOpen(false);
           setEditingInstance(null);
-          await api.updateInstance(
+          const update = async () => {
+            if (needsDownload) {
+              await enqueueInstall(payload.version, () => api.installVersion(payload.version));
+            }
+            if (versionChanged && !skipLockCheck) {
+              try {
+                await api.checkLock({ target: 'instance_upgrade', instanceId: latestInstance.id });
+              } catch (error) {
+                if (handleUpgradeLockCheckError(error, { checkFailedPayload: payload }))
+                  return SKIP_OPERATION;
+                throw error;
+              }
+            }
+            return enqueueUpgrade(latestInstance.id, () =>
+              api.updateInstance(latestInstance.id, {
+                name: payload.name,
+                version: payload.version,
+                host: payload.host,
+                port: payload.port,
+                checkUpdateEnabled: payload.checkUpdateEnabled,
+              })
+            );
+          };
+          if (!versionChanged) return update();
+          const direction = await api.compareVersions(payload.version, latestInstance.version);
+          return withDeployment(
             latestInstance.id,
-            payload.name,
-            payload.version,
-            payload.host,
-            payload.port,
-            payload.checkUpdateEnabled
+            needsDownload ? '下载版本' : direction > 0 ? '正在升级' : '正在降级',
+            update
           );
         },
-        onSuccess: () => {
-          closeUpgradeLockModal();
-          message.success(STATUS_MESSAGES.INSTANCE_UPDATED);
-          // done event from backend auto-closes the modal via event listener
-        },
-        onError: (error) => {
-          if (
-            !deployStarted &&
-            handleUpgradeLockCheckError(error, {
-              checkFailedPayload: payload,
-              onLockCheckError: () => {
-                setEditOpen(false);
-                setEditingInstance(null);
-              },
-            })
-          ) {
-            return;
-          }
-
-          handleApiError(error);
-          if (deployStarted) {
-            closeDeploy();
+        onSuccess: (result) => {
+          if (result.applies_on_next_start) {
+            message.success('设置已保存，地址/端口修改将在下次启动时生效');
+          } else if (result.plan === 'none') {
+            message.info('没有需要更改的内容');
+          } else {
+            message.success(STATUS_MESSAGES.INSTANCE_UPDATED);
           }
         },
       });
     },
-    [
-      startDeploy,
-      closeDeploy,
-      runOperation,
-      closeUpgradeLockModal,
-      handleUpgradeLockCheckError,
-      releases,
-    ]
+    [runOperation, closeUpgradeLockModal, handleUpgradeLockCheckError, releases]
   );
 
   const handleEdit = useCallback(
@@ -328,9 +262,8 @@ export default function Dashboard() {
         port: values.port ?? 0,
         checkUpdateEnabled: values.checkUpdateEnabled,
       });
-      await rebuildSnapshotFromDisk();
     },
-    [editingInstance, runInstanceEdit, rebuildSnapshotFromDisk]
+    [editingInstance, runInstanceEdit]
   );
 
   const handleContinueUpgradeAfterLockCheckFailure = useCallback(
@@ -341,30 +274,21 @@ export default function Dashboard() {
   );
 
   const executeInstanceAction = useCallback(
-    async <T,>({
-      id,
-      action,
-      successMessage,
-      precheck,
-      onSkipped,
-      onError,
-    }: InstanceActionOptions<T>) => {
+    async <T,>({ id, action, successMessage, precheck }: InstanceActionOptions<T>) => {
       await runOperation({
         key: OPERATION_KEYS.instance(id),
-        reloadBefore: true,
+        invalidate: [RESOURCE_KEYS.instances],
         task: async () => {
-          const { instances: latestInstances } = useAppStore.getState();
+          const latestInstances = await api.listInstanceRows();
           const latestInstance = findLatestOrSkip(
             latestInstances,
             (i) => i.id === id,
             '实例不存在或已被删除'
           );
           if (latestInstance === SKIP_OPERATION) {
-            onSkipped?.();
             return SKIP_OPERATION;
           }
           if (precheck && !precheck(latestInstance)) {
-            onSkipped?.();
             return SKIP_OPERATION;
           }
 
@@ -375,7 +299,6 @@ export default function Dashboard() {
         },
         onError: (error) => {
           handleApiError(error);
-          onError?.();
         },
       });
     },
@@ -384,21 +307,13 @@ export default function Dashboard() {
 
   const handleStart = useCallback(
     async (id: string) => {
-      const { instances: latestInstances } = useAppStore.getState();
-      const instance = latestInstances.find((i) => i.id === id);
-      if (!instance) return;
-
-      startDeploy(instance.name, 'start');
-
       await executeInstanceAction<number>({
         id,
-        action: api.startInstance,
+        action: (id) => withDeployment(id, '正在启动', () => api.startInstance(id)),
         successMessage: (port) => STATUS_MESSAGES.INSTANCE_STARTED(port),
-        onSkipped: closeDeploy,
-        onError: closeDeploy,
       });
     },
-    [startDeploy, closeDeploy, executeInstanceAction]
+    [executeInstanceAction]
   );
 
   const handleStop = useCallback(
@@ -416,6 +331,10 @@ export default function Dashboard() {
             message.info('实例正在停止');
             return false;
           }
+          if (instance.busy) {
+            message.info('该实例正在使用中（如前台运行 astr run），请等待当前操作结束');
+            return false;
+          }
           return true;
         },
       });
@@ -427,8 +346,15 @@ export default function Dashboard() {
     async (id: string) => {
       await executeInstanceAction<number>({
         id,
-        action: api.restartInstance,
+        action: (id) => withDeployment(id, '正在重启', () => api.restartInstance(id)),
         successMessage: (port) => STATUS_MESSAGES.INSTANCE_RESTARTED(port),
+        precheck: (instance) => {
+          if (instance.busy) {
+            message.info('该实例正在使用中（如前台运行 astr run），请等待当前操作结束');
+            return false;
+          }
+          return true;
+        },
       });
     },
     [executeInstanceAction]
@@ -436,12 +362,16 @@ export default function Dashboard() {
 
   const handleDelete = useCallback(async () => {
     if (!instanceToDelete) return;
+    if (instanceToDelete.id === BUILTIN_INSTANCE_ID) {
+      message.warning('内置 default 实例不可删除');
+      return;
+    }
 
     await runOperation({
       key: OPERATION_KEYS.deleteInstance,
-      reloadBefore: true,
+      invalidate: [RESOURCE_KEYS.instances, RESOURCE_KEYS.backups],
       task: async () => {
-        const { instances: latestInstances } = useAppStore.getState();
+        const latestInstances = await api.listInstanceRows();
         if (!latestInstances.some((i) => i.id === instanceToDelete.id)) {
           message.info('实例已删除');
           setDeleteOpen(false);
@@ -449,7 +379,10 @@ export default function Dashboard() {
           return SKIP_OPERATION;
         }
 
-        await api.deleteInstance(instanceToDelete.id);
+        const warnings = await api.deleteInstance(instanceToDelete.id);
+        for (const warning of warnings) {
+          message.warning(warning.message);
+        }
       },
       onSuccess: () => {
         message.success(STATUS_MESSAGES.INSTANCE_DELETED);
@@ -475,7 +408,7 @@ export default function Dashboard() {
   );
 
   const handleOpenCoreFolder = useCallback(async (instance: InstanceStatus) => {
-    const { instances: latestInstances } = useAppStore.getState();
+    const latestInstances = await api.listInstanceRows();
     if (!latestInstances.some((i) => i.id === instance.id)) {
       message.info('实例不存在或已被删除');
       return;
@@ -505,18 +438,18 @@ export default function Dashboard() {
     [navigate]
   );
 
-  const installedVersionSet = useMemo(() => new Set(versions.map((v) => v.version)), [versions]);
+  const installedVersionSet = useMemo(() => new Set(versions), [versions]);
 
   const versionOptions = useMemo(() => {
     if (releases.length === 0 && versions.length > 0) {
       return versions.map((v) => ({
         label: (
           <Space>
-            {v.version}
+            {v}
             <Tag color="green">已下载</Tag>
           </Space>
         ),
-        value: v.version,
+        value: v,
       }));
     }
 
@@ -541,6 +474,13 @@ export default function Dashboard() {
     [instances, instanceUpdateMap, latestVersion]
   );
 
+  // Batch upgrade rewrites every upgradable instance; it must not start while
+  // any per-instance lifecycle operation (start/stop/restart/update) is in flight.
+  const anyInstanceOperating = useMemo(
+    () => Object.entries(operations).some(([key, active]) => active && key.startsWith('instance:')),
+    [operations]
+  );
+
   const openUpgradeModal = useCallback((instance: InstanceStatus) => {
     setSingleUpgradeInstance(instance);
   }, []);
@@ -549,35 +489,22 @@ export default function Dashboard() {
     if (!singleUpgradeInstance || !latestVersion) return;
     const instance = singleUpgradeInstance;
     setSingleUpgradeInstance(null);
-    await runInstanceEdit({
-      instanceId: instance.id,
-      name: instance.name,
-      version: latestVersion,
-      host: instance.configured_host,
-      port: instance.configured_port,
-      checkUpdateEnabled: instance.check_update_enabled,
-    });
+    await runInstanceEdit({ instanceId: instance.id, version: latestVersion });
   }, [singleUpgradeInstance, latestVersion, runInstanceEdit]);
 
   const handleBatchUpgrade = useCallback(() => {
     if (!latestVersion || upgradableInstances.length === 0) return;
-    batchUpgrade.open(upgradableInstances, latestVersion);
-  }, [batchUpgrade, latestVersion, upgradableInstances]);
-
-  const handleBatchUpgradeClose = useCallback(() => {
-    batchUpgrade.resetAfterClose();
-    void rebuildSnapshotFromDisk();
-  }, [batchUpgrade, rebuildSnapshotFromDisk]);
+    openBatchUpgrade(upgradableInstances, latestVersion);
+  }, [openBatchUpgrade, latestVersion, upgradableInstances]);
 
   const columns = useMemo(
     () =>
       buildDashboardColumns({
-        deployProgress,
+        deployments,
         instanceUpdateMap,
         latestVersion,
         operations,
-        initialized,
-        loading,
+        dataReady: !instancesLoading,
         deleteOpen,
         instanceToDeleteId: instanceToDelete?.id,
         onStart: handleStart,
@@ -591,12 +518,11 @@ export default function Dashboard() {
         onUpgrade: openUpgradeModal,
       }),
     [
-      deployProgress,
+      deployments,
       instanceUpdateMap,
       latestVersion,
       operations,
-      initialized,
-      loading,
+      instancesLoading,
       deleteOpen,
       instanceToDelete?.id,
       handleStart,
@@ -613,7 +539,7 @@ export default function Dashboard() {
 
   const upgradeLockModalLoading =
     upgradeLockModal?.mode === 'checkFailed'
-      ? operations[OPERATION_KEYS.instance(upgradeLockModal.payload.instanceId)] || false
+      ? Boolean(operations[OPERATION_KEYS.instance(upgradeLockModal.payload.instanceId)])
       : false;
 
   // ========================================
@@ -624,15 +550,16 @@ export default function Dashboard() {
     <>
       <PageHeader
         title="实例管理"
-        onRefresh={() => rebuildSnapshotFromDisk()}
-        refreshLoading={loading}
+        titleExtra={<DaemonStatusIndicator daemon={daemonHealth} />}
+        onRefresh={() => invalidateLauncherState()}
+        refreshLoading={instancesFetching}
         actions={
           <Space>
             {upgradableInstances.length > 0 && (
               <Button
                 icon={<UpOutlined />}
                 onClick={handleBatchUpgrade}
-                disabled={batchUpgrade.state.open}
+                disabled={anyInstanceOperating || deployments.size > 0}
               >
                 批量更新 ({upgradableInstances.length})
               </Button>
@@ -650,17 +577,69 @@ export default function Dashboard() {
         }
       />
 
-      {releasesError && (
+      {releasesErrorMessage && (
         <Alert
           message="获取版本列表失败"
-          description={releasesError}
+          description={releasesErrorMessage}
           type="error"
           showIcon
           action={
-            <Button size="small" onClick={() => fetchReleases()}>
+            <Button size="small" onClick={() => refetchReleases()}>
               重试
             </Button>
           }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
+      {/* A failed instances query must never masquerade as an empty fleet. */}
+      {instancesError && !instancesLoading && (
+        <Alert
+          message="实例状态加载失败"
+          description={`无法获取实例状态：${getErrorMessage(instancesQueryError) || '未知错误'}。${
+            instances.length > 0 ? '以下为上次成功加载的数据，可能已过期。' : ''
+          }`}
+          type="warning"
+          showIcon
+          action={
+            <Button size="small" onClick={() => refetchInstances()}>
+              重试
+            </Button>
+          }
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
+      {/* A daemon stop/restart is in flight (update, data-dir switch, tray
+          action): explain the unreachable daemon instead of alarming the
+          user, and keep the poll running — the marker clears itself once the
+          replacement daemon is live. */}
+      {daemonHealth?.transition && (
+        <Alert
+          message={
+            daemonHealth.transition === 'stopping'
+              ? '守护进程正在停止'
+              : '守护进程正在重启'
+          }
+          description={
+            daemonHealth.transition === 'stopping'
+              ? '后台守护进程正在关闭。此期间需要守护进程的操作（启动/重启实例）会暂时失败，请等待停止完成后再试。'
+              : '后台守护进程正在重启（可能由于更新或数据目录切换）。此期间需要守护进程的操作会等待或暂时失败，守护进程恢复后状态将自动更新。'
+          }
+          type="info"
+          showIcon
+          style={{ marginBottom: 16 }}
+        />
+      )}
+
+      {/* Daemon diagnostics: only when a daemon EXISTS but cannot serve.
+          A merely-offline daemon is a legal state and stays silent. */}
+      {daemonHealth?.health === 'unhealthy' && (
+        <Alert
+          message="后台守护进程异常"
+          description={`检测到守护进程存在但暂时无法正常提供服务（${daemonHealth.health_reason ?? '原因未知'}）。托管实例的真实状态已标记为「状态未知」，相关操作已临时禁用；进程恢复或结束后状态将自动更新。`}
+          type="warning"
+          showIcon
           style={{ marginBottom: 16 }}
         />
       )}
@@ -669,9 +648,15 @@ export default function Dashboard() {
         dataSource={instances}
         columns={columns}
         rowKey="id"
-        loading={loading}
+        loading={instancesLoading}
         pagination={false}
-        locale={{ emptyText: '暂无实例' }}
+        locale={{
+          emptyText: instancesError
+            ? '实例状态加载失败，请重试'
+            : !instancesLoading
+              ? '暂无实例'
+              : '加载中…',
+        }}
       />
 
       {/* Create Modal */}
@@ -735,7 +720,7 @@ export default function Dashboard() {
             )}
           </>
         }
-        loading={operations[OPERATION_KEYS.deleteInstance]}
+        loading={Boolean(operations[OPERATION_KEYS.deleteInstance])}
         lockOnLoading
         onConfirm={handleDelete}
         onCancel={() => {
@@ -771,29 +756,12 @@ export default function Dashboard() {
         }
         loading={
           singleUpgradeInstance
-            ? operations[OPERATION_KEYS.instance(singleUpgradeInstance.id)] || false
+            ? Boolean(operations[OPERATION_KEYS.instance(singleUpgradeInstance.id)])
             : false
         }
         lockOnLoading
         onConfirm={handleConfirmSingleUpgrade}
         onCancel={() => setSingleUpgradeInstance(null)}
-      />
-
-      <BatchUpgradeModal
-        state={batchUpgrade.state}
-        instances={upgradableInstances}
-        latestVersion={latestVersion}
-        onStart={batchUpgrade.start}
-        onContinueAfterLockCheck={batchUpgrade.continueAfterLockCheck}
-        onClose={handleBatchUpgradeClose}
-      />
-
-      {/* Deploy Progress Modal */}
-      <DeployProgressModal
-        open={isDeployModalOpen}
-        instanceName={deployingInstanceName}
-        deployType={deployType}
-        progress={deployProgress}
       />
     </>
   );

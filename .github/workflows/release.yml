@@ -136,8 +136,38 @@ jobs:
             core.setOutput('release_body', body);
             core.info(`Prepared release body for ${currentTag}.`);
 
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup node
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check crate boundaries
+        run: node scripts/check-boundaries.mjs
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+
+      - name: Run astr-cli-lib unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib --all-features --locked
+
+      - name: Run library end-to-end tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib-e2e --locked
+
   publish-tauri:
-    needs: prepare-release
+    needs: [prepare-release, verify]
     permissions:
       contents: write
     strategy:

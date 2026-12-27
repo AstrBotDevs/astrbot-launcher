@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 
-use crate::utils::sync::lock_mutex_recover;
+use astr_cli_lib::sync::lock_mutex_recover;
 use tauri::{AppHandle, Emitter as _, Manager as _, State, Url};
 use tauri_plugin_deep_link::DeepLinkExt as _;
 
@@ -111,7 +111,9 @@ mod tests {
 
     #[test]
     fn preserves_the_market_identity_and_optional_registry() {
-        let target = parse_target("astrbot-launcher://extension/plugins?market_plugin_id=author%2Fname&registry_url=https%3A%2F%2Fmarket.example%2Fplugins.json");
+        let target = parse_target(
+            "astrbot-launcher://extension/plugins?market_plugin_id=author%2Fname&registry_url=https%3A%2F%2Fmarket.example%2Fplugins.json",
+        );
         assert!(target.is_some());
         let Some(target) = target else {
             return;
@@ -137,6 +139,8 @@ mod tests {
             "astrbot-launcher://extension/plugins?market_plugin_id=a%2Fb&registry_url=http://example.com/plugins.json",
             "astrbot-launcher://extension/plugins?market_plugin_id=invalid",
             "astrbot-launcher://extension/plugins?market_plugin_id=a%2Fb&url=https://example.com",
-        ] { assert!(parse_target(value).is_none()); }
+        ] {
+            assert!(parse_target(value).is_none());
+        }
     }
 }

@@ -99,6 +99,12 @@ export function EditInstanceModal({
   const changeAction = isVersionChanged ? (versionCmp > 0 ? '升级' : '降级') : null;
   const okText = changeAction ?? '确定';
 
+  const isRunning = instance != null && instance.state !== 'stopped';
+  // A foreground `astr run` (or any exclusive operation) holds the instance
+  // lock: version/endpoint changes are rejected until it ends. We only know
+  // the resource is occupied, not which operation holds it.
+  const isResourceBusy = instance?.busy ?? false;
+
   const versionOptions = useMemo(
     () =>
       releases.map((release) => ({
@@ -134,6 +140,23 @@ export function EditInstanceModal({
       destroyOnHidden
     >
       <Form form={form} layout="vertical" onFinish={(values) => void onSubmit(values)}>
+        {isResourceBusy && (
+          <Typography.Text type="warning" style={{ display: 'block', marginBottom: 16 }}>
+            该实例正在使用中（如前台运行 astr
+            run）或其他独占操作进行中。修改名称等元数据会立即保存；版本、地址或端口的变更需等待当前操作结束。
+          </Typography.Text>
+        )}
+        {!isResourceBusy && isRunning && (
+          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+            实例正在运行：名称与更新偏好立即生效，无需重启；地址/端口修改将在下次启动时生效；
+            {isVersionChanged ? '版本变更将自动备份并重启实例。' : '版本变更会短暂中断服务。'}
+          </Typography.Text>
+        )}
+        {!isRunning && !isResourceBusy && isVersionChanged && (
+          <Typography.Text type="secondary" style={{ display: 'block', marginBottom: 16 }}>
+            版本变更将执行 备份 → 部署 → 恢复数据 流程。
+          </Typography.Text>
+        )}
         <Form.Item name="name" label="名称" rules={[{ required: true }]}>
           <Input />
         </Form.Item>

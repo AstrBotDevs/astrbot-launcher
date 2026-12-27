@@ -1,6 +1,21 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { GitHubRelease, AppSnapshot, ThemePreference } from './types';
-import type { DataDirChangeResult, RepairPreserveScope, WebuiSession } from './types';
+import type { GitHubRelease, ThemePreference } from './types';
+import type {
+  AppConfig,
+  BackupInfo,
+  CleanupWarning,
+  ComponentsSnapshot,
+  DataDirChangeResult,
+  InstanceListSnapshot,
+  InstallTarget,
+  RebuildInstanceManifestResult,
+  LogEntry,
+  LauncherImportReport,
+  RepairPreserveScope,
+  RestoreBackupResult,
+  UpdateFlowResult,
+  WebuiSession,
+} from './types';
 
 type LockCheckRequest =
   | {
@@ -13,15 +28,20 @@ type LockCheckRequest =
     };
 
 export const api = {
-  takePluginInstallRequest: () =>
-    invoke<{ market_plugin_id: string; registry_url: string | null } | null>(
-      'take_plugin_install_request'
-    ),
+  takePluginInstallRequest: () => invoke<InstallTarget | null>('take_plugin_install_request'),
+  takeLauncherImportReport: () =>
+    invoke<LauncherImportReport | null>('take_launcher_import_report'),
   // ========================================
-  // Snapshot
+  // Per-resource queries (event-driven cache)
   // ========================================
-  getAppSnapshot: () => invoke<AppSnapshot>('get_app_snapshot'),
-  rebuildAppSnapshot: () => invoke<AppSnapshot>('rebuild_app_snapshot'),
+  listInstances: () => invoke<InstanceListSnapshot>('list_instances'),
+  /** Just the instance rows of the shared snapshot (one daemon probe). */
+  listInstanceRows: async () => (await invoke<InstanceListSnapshot>('list_instances')).instances,
+  listVersions: () => invoke<string[]>('list_versions'),
+  listBackups: () => invoke<BackupInfo[]>('list_backups'),
+  getComponents: () => invoke<ComponentsSnapshot>('get_components'),
+  getConfig: () => invoke<AppConfig>('get_config'),
+  getDataDir: () => invoke<string>('get_data_dir'),
 
   // ========================================
   // Config
@@ -36,8 +56,7 @@ export const api = {
   savePypiMirror: (pypiMirror: string) => invoke<void>('save_pypi_mirror', { pypiMirror }),
   saveNodejsMirror: (nodejsMirror: string) => invoke<void>('save_nodejs_mirror', { nodejsMirror }),
   saveNpmRegistry: (npmRegistry: string) => invoke<void>('save_npm_registry', { npmRegistry }),
-  saveUseUvForDeps: (useUvForDeps: boolean) =>
-    invoke<void>('save_use_uv_for_deps', { useUvForDeps }),
+  setDaemonAutostart: (enabled: boolean) => invoke<AppConfig>('set_daemon_autostart', { enabled }),
   saveCloseToTray: (closeToTray: boolean) => invoke<void>('save_close_to_tray', { closeToTray }),
   saveAutostartMinimizeToTray: (autostartMinimizeToTray: boolean) =>
     invoke<void>('save_autostart_minimize_to_tray', { autostartMinimizeToTray }),
@@ -62,6 +81,9 @@ export const api = {
   // ========================================
   setDataDir: (newDir: string) => invoke<DataDirChangeResult>('set_data_dir', { newDir }),
   openFolder: (path: string) => invoke<void>('open_folder', { path }),
+  requestAppExit: () => invoke<void>('request_app_exit'),
+  prepareForUpdate: () => invoke<void>('prepare_for_update'),
+  recoverDaemonAfterUpdate: () => invoke<void>('recover_daemon_after_update'),
 
   // ========================================
   // Components
@@ -83,8 +105,8 @@ export const api = {
   // ========================================
   // Version Management
   // ========================================
-  installVersion: (release: GitHubRelease) => invoke<void>('install_version', { release }),
-  uninstallVersion: (version: string) => invoke<void>('uninstall_version', { version }),
+  installVersion: (version: string) => invoke<void>('install_version', { version }),
+  uninstallVersion: (version: string) => invoke<CleanupWarning[]>('uninstall_version', { version }),
 
   // ========================================
   // Troubleshooting
@@ -101,8 +123,7 @@ export const api = {
   clearUvCache: () => invoke<void>('clear_uv_cache'),
   repairInstance: (instanceId: string, preserveScope: RepairPreserveScope) =>
     invoke<void>('repair_instance', { instanceId, preserveScope }),
-  rebuildInstanceManifest: () =>
-    invoke<{ instances: number; versions: number }>('rebuild_instance_manifest'),
+  rebuildInstanceManifest: () => invoke<RebuildInstanceManifestResult>('rebuild_instance_manifest'),
 
   // ========================================
   // Instance Management
@@ -110,37 +131,34 @@ export const api = {
   openInstanceCoreFolder: (instanceId: string) =>
     invoke<void>('open_instance_core_folder', { instanceId }),
   createInstance: (name: string, version: string, port: number = 0) =>
-    invoke<void>('create_instance', { name, version, port }),
-  deleteInstance: (instanceId: string) => invoke<void>('delete_instance', { instanceId }),
+    invoke<string>('create_instance', { name, version, port }),
+  deleteInstance: (instanceId: string) =>
+    invoke<CleanupWarning[]>('delete_instance', { instanceId }),
   updateInstance: (
     instanceId: string,
-    name?: string,
-    version?: string,
-    host?: string,
-    port?: number,
-    checkUpdateEnabled?: boolean
-  ) =>
-    invoke<void>('update_instance', {
-      instanceId,
-      request: {
-        name: name ?? null,
-        version: version ?? null,
-        host: host ?? null,
-        port: port ?? null,
-        checkUpdateEnabled: checkUpdateEnabled ?? null,
-      },
-    }),
+    request: {
+      name?: string;
+      version?: string;
+      host?: string;
+      port?: number;
+      checkUpdateEnabled?: boolean;
+    }
+  ) => invoke<UpdateFlowResult>('update_instance', { instanceId, request }),
   startInstance: (instanceId: string) => invoke<number>('start_instance', { instanceId }),
   stopInstance: (instanceId: string) => invoke<void>('stop_instance', { instanceId }),
   restartInstance: (instanceId: string) => invoke<number>('restart_instance', { instanceId }),
-  getInstancePort: (instanceId: string) => invoke<number>('get_instance_port', { instanceId }),
   getInstanceWebuiSession: (instanceId: string) =>
     invoke<WebuiSession>('get_instance_webui_session', { instanceId }),
+  getInstanceLogs: (instanceId: string, tail = 500) =>
+    invoke<Omit<LogEntry, 'seq'>[]>('get_instance_logs', { instanceId, tail }),
 
   // ========================================
   // Backup
   // ========================================
   createBackup: (instanceId: string) => invoke<string>('create_backup', { instanceId }),
-  restoreBackup: (backupPath: string) => invoke<void>('restore_backup', { backupPath }),
+  restoreBackup: (backupPath: string) =>
+    invoke<RestoreBackupResult>('restore_backup', { backupPath }),
   deleteBackup: (backupPath: string) => invoke<void>('delete_backup', { backupPath }),
+  prepareInstanceWebui: (instanceId: string) =>
+    invoke<void>('prepare_instance_webui', { instanceId }),
 };

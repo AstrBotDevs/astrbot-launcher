@@ -25,12 +25,7 @@
 
     // Keep the desktopManaged marker across in-iframe reloads, but drop credentials
     // so they never persist in window.name.
-    window.name =
-      PREFIX +
-      JSON.stringify({
-        instanceId: payload.instanceId,
-        desktopManaged: true,
-      });
+    window.name = PREFIX + JSON.stringify({ desktopManaged: true });
 
     if (payload.token && payload.username) {
       try {

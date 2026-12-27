@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { useAppStore } from '../stores';
+import { useConfig } from './useResources';
 import type { ResolvedTheme, ThemePreference } from '../types';
 
 const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)';
@@ -43,7 +43,8 @@ function resolveTheme(
 }
 
 export function useResolvedTheme(): ResolvedTheme {
-  const themePreference = useAppStore((s) => s.config?.theme_preference ?? 'system');
+  const { data: config } = useConfig();
+  const themePreference = config?.theme_preference ?? 'system';
   const shouldResolveSystemTheme = themePreference === 'system';
   const systemTheme = useSyncExternalStore<ResolvedTheme>(
     shouldResolveSystemTheme ? subscribeToSystemTheme : subscribeToNoop,

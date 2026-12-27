@@ -1,8 +1,10 @@
-import { useState, useEffect, useRef, useCallback, type ComponentRef } from 'react';
+import { withDeployment } from '../stores/useAppStore';
+import { useState, useEffect, useRef, useCallback, useEffectEvent, type ComponentRef } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { Button, Spin, Typography, theme } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
 import { api } from '../api';
+import { useInstances } from '../hooks/useResources';
 import { handleApiError, getErrorMessage } from '../utils';
 import type { WebuiSession } from '../types';
 
@@ -33,21 +35,15 @@ function isBridgeRequest(data: unknown): data is BridgeRequest {
   );
 }
 
-function buildFrameName(instanceId: string, session: WebuiSession): string {
+function buildFrameName(session: WebuiSession): string {
   return (
     FRAME_NAME_PREFIX +
     JSON.stringify({
-      instanceId,
       desktopManaged: session.desktop_managed,
       token: session.token ?? undefined,
       username: session.username ?? undefined,
     })
   );
-}
-
-interface LoadedWebuiView {
-  instanceId: string;
-  session: WebuiSession;
 }
 
 export default function WebUIView() {
@@ -59,20 +55,23 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { token } = theme.useToken();
-  const [loadedView, setLoadedView] = useState<LoadedWebuiView | null>(null);
-  const [errorInstanceId, setErrorInstanceId] = useState<string | null>(null);
-  const [restartingIds, setRestartingIds] = useState<string[]>([]);
+  const [session, setSession] = useState<WebuiSession | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [frameKey, setFrameKey] = useState(0);
   const frameRef = useRef<ComponentRef<'iframe'> | null>(null);
-  const activeInstanceIdRef = useRef<string | undefined>(instanceId);
-  const displayedViewRef = useRef<LoadedWebuiView | null>(null);
   const mountedRef = useRef(true);
-  const inFlightRestartsRef = useRef<Set<string>>(new Set());
+  // React state renders the overlay; the ref also blocks a second message before render.
+  const restartPending = useRef(false);
+  const lastSeenPidRef = useRef<number | null>(null);
+  const { data: instances = [], isLoading: instancesLoading, refetch } = useInstances();
+  const instanceStatus = instanceId ? instances.find((i) => i.id === instanceId) : undefined;
 
-  const activeView = instanceId && loadedView?.instanceId === instanceId ? loadedView : null;
-  const activeSession = activeView?.session ?? null;
-  const loading = Boolean(instanceId) && !activeSession && errorInstanceId !== instanceId;
-  const restarting = instanceId !== undefined && restartingIds.includes(instanceId);
+  const isStopped = instanceStatus?.state === 'stopped';
+  const activeSession = isStopped ? null : session;
+  const loading =
+    Boolean(instanceId) && !activeSession && !loadFailed && (instancesLoading || !isStopped);
+  const displayedSession = useEffectEvent(() => activeSession);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -81,81 +80,92 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
     };
   }, []);
 
-  useEffect(() => {
-    activeInstanceIdRef.current = instanceId;
-    displayedViewRef.current = activeView;
-  }, [instanceId, activeView]);
+  // Initial load and external restarts share one session exchange. A PID can
+  // be reused, and a self-restart may change only the PID within the same run.
+  const statusState = instanceStatus?.state ?? null;
+  const statusRunId = instanceStatus?.run_id ?? null;
+  const statusPid = instanceStatus?.pid ?? null;
+  const statusPort = instanceStatus?.port ?? 0;
 
   useEffect(() => {
-    if (!instanceId) return;
+    if (!instanceId || statusState === 'stopped') {
+      lastSeenPidRef.current = null;
+      return;
+    }
+    if (instancesLoading || statusState === 'starting' || statusState === 'stopping') return;
+    if (restartPending.current || restarting) return;
+    const displayed = displayedSession();
+    if (
+      displayed &&
+      displayed.port === statusPort &&
+      displayed.run_id === statusRunId &&
+      lastSeenPidRef.current === statusPid
+    ) {
+      return;
+    }
     let cancelled = false;
     api
       .getInstanceWebuiSession(instanceId)
-      .then((s) => {
-        if (cancelled) return;
-        setErrorInstanceId((prev) => (prev === instanceId ? null : prev));
-        setLoadedView({ instanceId, session: s });
+      .then((next) => {
+        if (cancelled || restartPending.current) return;
+        setLoadFailed(false);
+        const prev = displayedSession();
+        lastSeenPidRef.current = statusPid;
+        if (
+          prev &&
+          (prev.port !== next.port || prev.run_id !== next.run_id || prev.token !== next.token)
+        ) {
+          setFrameKey((k) => k + 1);
+        }
+        setSession(next);
       })
-      .catch((e: unknown) => {
-        if (cancelled) return;
-        handleApiError(e);
-        setLoadedView((prev) => (prev?.instanceId === instanceId ? null : prev));
-        setErrorInstanceId(instanceId);
+      .catch((error: unknown) => {
+        if (cancelled || restartPending.current || displayedSession()) return;
+        handleApiError(error);
+        setLoadFailed(true);
       });
     return () => {
       cancelled = true;
-      setLoadedView((prev) => (prev?.instanceId === instanceId ? null : prev));
-      setErrorInstanceId((prev) => (prev === instanceId ? null : prev));
     };
-  }, [instanceId]);
+  }, [instanceId, instancesLoading, statusState, statusRunId, statusPid, statusPort, restarting]);
 
-  const restartInstance = useCallback(
-    async (targetInstanceId: string): Promise<{ ok: boolean; reason: string | null }> => {
-      if (!targetInstanceId) return { ok: false, reason: 'missing instance id' };
-      if (inFlightRestartsRef.current.has(targetInstanceId)) {
-        return { ok: false, reason: 'restart already in progress' };
-      }
-      inFlightRestartsRef.current.add(targetInstanceId);
-      setRestartingIds((prev) =>
-        prev.includes(targetInstanceId) ? prev : [...prev, targetInstanceId]
-      );
-      try {
-        await api.restartInstance(targetInstanceId);
-        if (!mountedRef.current || activeInstanceIdRef.current !== targetInstanceId) {
-          return { ok: true, reason: null };
-        }
-        const next = await api.getInstanceWebuiSession(targetInstanceId);
-        if (!mountedRef.current || activeInstanceIdRef.current !== targetInstanceId) {
-          return { ok: true, reason: null };
-        }
-        setErrorInstanceId((prev) => (prev === targetInstanceId ? null : prev));
-        setLoadedView({ instanceId: targetInstanceId, session: next });
-        // The port may change after a restart; remount the frame with a fresh session.
+  const restartInstance = useCallback(async (): Promise<{ ok: boolean; reason: string | null }> => {
+    if (!instanceId) return { ok: false, reason: 'missing instance id' };
+    if (restartPending.current) return { ok: false, reason: 'restart already in progress' };
+    restartPending.current = true;
+    setRestarting(true);
+    try {
+      await withDeployment(instanceId, '正在重启', () => api.restartInstance(instanceId));
+      if (!mountedRef.current) return { ok: true, reason: null };
+      // Refresh the cached PID alongside the new session so the next poll
+      // does not exchange credentials a second time for the same run.
+      const [next, snapshot] = await Promise.all([
+        api.getInstanceWebuiSession(instanceId),
+        refetch(),
+      ]);
+      if (mountedRef.current) {
+        const row = snapshot.data?.instances.find((i) => i.id === instanceId);
+        lastSeenPidRef.current = row?.run_id === next.run_id ? (row?.pid ?? null) : null;
+        setLoadFailed(false);
+        setSession(next);
         setFrameKey((k) => k + 1);
-        return { ok: true, reason: null };
-      } catch (e) {
-        if (mountedRef.current && activeInstanceIdRef.current === targetInstanceId) {
-          handleApiError(e);
-        }
-        return { ok: false, reason: getErrorMessage(e) || 'restart failed' };
-      } finally {
-        inFlightRestartsRef.current.delete(targetInstanceId);
-        if (mountedRef.current) {
-          setRestartingIds((prev) => prev.filter((id) => id !== targetInstanceId));
-        }
       }
-    },
-    []
-  );
+      return { ok: true, reason: null };
+    } catch (e) {
+      if (mountedRef.current) handleApiError(e);
+      return { ok: false, reason: getErrorMessage(e) || 'restart failed' };
+    } finally {
+      restartPending.current = false;
+      if (mountedRef.current) setRestarting(false);
+    }
+  }, [instanceId, refetch]);
 
   // The embedded WebUI asks the launcher to restart the instance (see webui_bridge.js).
   useEffect(() => {
     const onMessage = (event: BridgeMessageEvent) => {
       const frameWindow = frameRef.current?.contentWindow;
-      const currentView = displayedViewRef.current;
-      if (!frameWindow || !currentView || event.source !== frameWindow) return;
-      if (currentView.instanceId !== activeInstanceIdRef.current) return;
-      if (event.origin !== `http://localhost:${currentView.session.port}`) return;
+      if (!frameWindow || !activeSession || event.source !== frameWindow) return;
+      if (event.origin !== `http://localhost:${activeSession.port}`) return;
       if (!isBridgeRequest(event.data)) return;
 
       const { id, action } = event.data;
@@ -168,7 +178,7 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
       };
 
       if (action === 'restart') {
-        void restartInstance(currentView.instanceId).then(respond);
+        void restartInstance().then(respond);
       } else {
         respond({ ok: false, reason: `unsupported action: ${action}` });
       }
@@ -176,7 +186,7 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
 
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [restartInstance]);
+  }, [activeSession, restartInstance]);
 
   if (loading) {
     return (
@@ -193,7 +203,7 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
     );
   }
 
-  if (!activeView || !activeSession) {
+  if (!instanceId || !activeSession) {
     return (
       <div style={{ padding: 24 }}>
         <Button icon={<ArrowLeftOutlined />} onClick={() => navigate('/')}>
@@ -203,7 +213,9 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
           type="secondary"
           style={{ display: 'block', textAlign: 'center', marginTop: 48 }}
         >
-          无法获取实例端口
+          {instanceStatus?.state === 'stopped'
+            ? '实例未运行，请先在面板中启动实例'
+            : '无法获取实例端口'}
         </Typography.Text>
       </div>
     );
@@ -251,9 +263,9 @@ function InstanceWebUIView({ instanceId }: { instanceId: string | undefined }) {
       </div>
       <iframe
         ref={frameRef}
-        key={`${activeView.instanceId}-${activeSession.port}-${frameKey}`}
+        key={`${instanceId}-${activeSession.port}-${frameKey}`}
         src={`${origin}${installHash}`}
-        name={buildFrameName(activeView.instanceId, activeSession)}
+        name={buildFrameName(activeSession)}
         style={{
           flex: 1,
           minHeight: 0,

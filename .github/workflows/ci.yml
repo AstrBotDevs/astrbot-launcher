@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Lint
+        run: pnpm run fe:lint
+      - name: Unit tests
+        run: pnpm run test
+      - name: Production build
+        run: pnpm run build
+      - name: Crate boundary check
+        run: pnpm run check:boundaries
+
+  rust:
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux is the primary target; Windows/macOS guard platform-specific
+        # code paths that cannot be exercised on a single OS.
+        platform: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Format
+        working-directory: src-tauri
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Full workspace tests (incl. e2e)
+        if: matrix.platform == 'ubuntu-latest'
+        working-directory: src-tauri
+        run: cargo test --workspace --all-features --locked
+      - name: Library tests
+        if: matrix.platform != 'ubuntu-latest'
+        working-directory: src-tauri
+        run: cargo test -p astr-cli-lib -p astr-cli --all-features --locked

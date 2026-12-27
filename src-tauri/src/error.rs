@@ -23,8 +23,6 @@ pub enum ErrorKind {
     InstanceNotRunning,
     /// Version not found or not installed
     VersionNotFound,
-    /// Version is in use by an instance
-    VersionInUse,
     /// Configuration error
     Config,
     /// File system error
@@ -37,8 +35,14 @@ pub enum ErrorKind {
     PythonNotInstalled,
     /// Process error
     Process,
+    /// Another operation holds the instance lock
+    InstanceBusy,
     /// Target is locked by other processes
     ProcessLocking,
+    /// Daemon is not running or unreachable
+    DaemonUnavailable,
+    /// GUI and daemon speak incompatible IPC protocol versions
+    ProtocolMismatch,
     /// Port is occupied
     PortOccupied,
     /// Host address is invalid or not available
@@ -47,8 +51,6 @@ pub enum ErrorKind {
     StartupTimeout,
     /// Backup error
     Backup,
-    /// GitHub API error
-    GitHub,
     /// General error
     Other,
 }
@@ -60,19 +62,20 @@ impl ErrorKind {
             Self::InstanceRunning => 1002,
             Self::InstanceNotRunning => 1003,
             Self::VersionNotFound => 1004,
-            Self::VersionInUse => 1005,
             Self::Config => 2001,
             Self::Io => 2002,
             Self::Network => 2003,
             Self::Python => 3001,
             Self::PythonNotInstalled => 3002,
             Self::Process => 3003,
+            Self::InstanceBusy => 3008,
+            Self::DaemonUnavailable => 5001,
+            Self::ProtocolMismatch => 5002,
             Self::PortOccupied => 3004,
             Self::StartupTimeout => 3005,
             Self::ProcessLocking => 3006,
             Self::InvalidHost => 3007,
             Self::Backup => 4001,
-            Self::GitHub => 4002,
             Self::Other => 9999,
         }
     }
@@ -114,16 +117,6 @@ impl AppError {
         Self::new(
             ErrorKind::VersionNotFound,
             HashMap::from([("version".to_string(), version.to_string())]),
-        )
-    }
-
-    pub fn version_in_use(version: &str, instance_name: &str) -> Self {
-        Self::new(
-            ErrorKind::VersionInUse,
-            HashMap::from([
-                ("version".to_string(), version.to_string()),
-                ("instance".to_string(), instance_name.to_string()),
-            ]),
         )
     }
 
@@ -190,18 +183,8 @@ impl AppError {
         Self::with_detail(ErrorKind::Backup, message)
     }
 
-    pub fn backup_arch_mismatch(backup_arch: &str, current_arch: &str) -> Self {
-        Self::new(
-            ErrorKind::Backup,
-            HashMap::from([
-                ("backup_arch".to_string(), backup_arch.to_string()),
-                ("current_arch".to_string(), current_arch.to_string()),
-            ]),
-        )
-    }
-
-    pub fn github(message: impl Into<String>) -> Self {
-        Self::with_detail(ErrorKind::GitHub, message)
+    pub fn daemon_unavailable(message: impl Into<String>) -> Self {
+        Self::with_detail(ErrorKind::DaemonUnavailable, message)
     }
 
     pub fn other(message: impl Into<String>) -> Self {
@@ -282,6 +265,39 @@ impl From<walkdir::Error> for AppError {
 impl From<serde_json::Error> for AppError {
     fn from(err: serde_json::Error) -> Self {
         Self::config(err.to_string())
+    }
+}
+
+impl From<astr_cli_lib::error::AppError> for AppError {
+    fn from(err: astr_cli_lib::error::AppError) -> Self {
+        use astr_cli_lib::error::ErrorKind as CoreKind;
+        let kind = match err.kind() {
+            CoreKind::InstanceNotFound => ErrorKind::InstanceNotFound,
+            CoreKind::InstanceRunning => ErrorKind::InstanceRunning,
+            CoreKind::InstanceNotRunning => ErrorKind::InstanceNotRunning,
+            CoreKind::InstanceBusy => ErrorKind::InstanceBusy,
+            CoreKind::VersionNotFound => ErrorKind::VersionNotFound,
+            CoreKind::Config => ErrorKind::Config,
+            CoreKind::Io => ErrorKind::Io,
+            CoreKind::Network => ErrorKind::Network,
+            CoreKind::Python => ErrorKind::Python,
+            CoreKind::PythonNotInstalled => ErrorKind::PythonNotInstalled,
+            CoreKind::Process => ErrorKind::Process,
+            CoreKind::ProcessLocking => ErrorKind::ProcessLocking,
+            CoreKind::PortOccupied => ErrorKind::PortOccupied,
+            CoreKind::InvalidHost => ErrorKind::InvalidHost,
+            CoreKind::StartupTimeout => ErrorKind::StartupTimeout,
+            CoreKind::Backup => ErrorKind::Backup,
+            CoreKind::DaemonUnavailable => ErrorKind::DaemonUnavailable,
+            CoreKind::ProtocolMismatch => ErrorKind::ProtocolMismatch,
+            CoreKind::Other => ErrorKind::Other,
+        };
+        let mut payload: HashMap<String, String> = err.payload().clone().into_iter().collect();
+        let detail = err.to_string();
+        if !detail.is_empty() {
+            payload.entry("detail".to_string()).or_insert(detail);
+        }
+        Self::new(kind, payload)
     }
 }
 

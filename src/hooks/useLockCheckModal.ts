@@ -1,14 +1,14 @@
 import { useCallback, useState } from 'react';
 import { parseProcessLockingError } from '../utils';
 
-type LockCheckModalBase = {
-  detail: string;
-  lockingProcesses: string[];
-};
-
+/**
+ * `checkFailed`: the lock check itself did not run, so the GUI may offer to
+ * continue at the user's risk — no process list exists. `locked`: the check
+ * ran and found lockers, which are listed.
+ */
 export type LockCheckModalState<TPayload> =
-  | ({ mode: 'checkFailed'; payload: TPayload } & LockCheckModalBase)
-  | ({ mode: 'locked' } & LockCheckModalBase);
+  | { mode: 'checkFailed'; payload: TPayload; detail: string }
+  | { mode: 'locked'; detail: string; lockingProcesses: string[] };
 
 type HandleLockCheckErrorOptions<TPayload> = {
   checkFailedPayload: TPayload;
@@ -36,7 +36,6 @@ export function useLockCheckModal<TPayload>() {
           mode,
           payload: options.checkFailedPayload,
           detail: lockCheckError.detail,
-          lockingProcesses: lockCheckError.lockingProcesses,
         });
       } else {
         setLockCheckModal({

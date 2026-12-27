@@ -1,0 +1,61 @@
+[package]
+name = "astr-cli-lib"
+version = "0.1.0"
+edition = "2024"
+description = "Library behind the `astr` CLI (and the desktop launcher): deployment, instance, runtime, backup, and daemon supervision"
+license = "MIT"
+
+[features]
+default = []
+launcher-import = ["dep:redb"]
+
+[dependencies]
+blake3 = "1.8.9"
+chrono = { workspace = true }
+dirs = { workspace = true }
+flate2 = { workspace = true }
+fs4 = "1.1.1"
+futures-util = { workspace = true }
+interprocess = { version = "2.4.11", features = ["tokio"] }
+log = { workspace = true }
+nanoid = { workspace = true }
+portpicker = { workspace = true }
+redb = { workspace = true, optional = true }
+reqwest = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.11.3"
+tar = { workspace = true }
+tokio = { workspace = true, features = ["fs", "net", "signal"] }
+toml = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+zip = { workspace = true }
+
+[target."cfg(unix)".dependencies]
+libc = "0.2.191"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.101.0", features = [
+    "Win32_System_Threading",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_RestartManager",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

@@ -3,7 +3,6 @@ export const ErrorCode = {
   INSTANCE_RUNNING: 1002,
   INSTANCE_NOT_RUNNING: 1003,
   VERSION_NOT_FOUND: 1004,
-  VERSION_IN_USE: 1005,
   CONFIG: 2001,
   IO: 2002,
   NETWORK: 2003,
@@ -14,8 +13,10 @@ export const ErrorCode = {
   STARTUP_TIMEOUT: 3005,
   PROCESS_LOCKING: 3006,
   INVALID_HOST: 3007,
+  INSTANCE_BUSY: 3008,
+  DAEMON_UNAVAILABLE: 5001,
+  PROTOCOL_MISMATCH: 5002,
   BACKUP: 4001,
-  GITHUB: 4002,
   OTHER: 9999,
 } as const;
 
@@ -27,7 +28,6 @@ const ERROR_TEMPLATES: Record<number, ErrorTemplate> = {
   [ErrorCode.INSTANCE_RUNNING]: '实例正在运行，请先停止',
   [ErrorCode.INSTANCE_NOT_RUNNING]: '实例未运行',
   [ErrorCode.VERSION_NOT_FOUND]: '版本 {version} 未下载',
-  [ErrorCode.VERSION_IN_USE]: '版本 {version} 正在被实例 {instance} 使用，无法删除',
   [ErrorCode.CONFIG]: '配置错误: {detail}',
   [ErrorCode.IO]: '文件系统错误: {detail}',
   [ErrorCode.NETWORK]: (p) =>
@@ -40,11 +40,10 @@ const ERROR_TEMPLATES: Record<number, ErrorTemplate> = {
   [ErrorCode.PORT_OCCUPIED]: '端口 {port} 已被占用',
   [ErrorCode.INVALID_HOST]: '主机地址无效或不可用: {detail}',
   [ErrorCode.STARTUP_TIMEOUT]: '实例启动超时',
-  [ErrorCode.BACKUP]: (p) =>
-    p.backup_arch
-      ? `备份架构 (${p.backup_arch}) 与当前架构 (${p.current_arch}) 不兼容`
-      : `备份错误: ${p.detail}`,
-  [ErrorCode.GITHUB]: 'GitHub API 错误: {detail}',
+  [ErrorCode.INSTANCE_BUSY]: '实例资源正被其他操作占用，请稍后重试: {detail}',
+  [ErrorCode.DAEMON_UNAVAILABLE]: '后台守护进程暂不可用: {detail}',
+  [ErrorCode.PROTOCOL_MISMATCH]: '守护进程协议版本不匹配，请执行「astr daemon stop」后重试: {detail}',
+  [ErrorCode.BACKUP]: (p) => `备份错误: ${p.detail}`,
   [ErrorCode.OTHER]: '操作失败: {detail}',
 };
 

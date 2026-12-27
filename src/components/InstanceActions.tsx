@@ -10,12 +10,13 @@ import {
   FileTextOutlined,
 } from '@ant-design/icons';
 import type { InstanceStatus } from '../types';
+import { BUILTIN_INSTANCE_ID } from '../utils/instanceStatus';
 
 interface InstanceActionsProps {
   instance: InstanceStatus;
+  /** True while ANY mutating operation is in flight (local or lock-derived). */
   loading: boolean;
-  snapshotReady: boolean;
-  isDeploying: boolean;
+  dataReady: boolean;
   isDeleting: boolean;
   onStart: (id: string) => void;
   onStop: (id: string) => void;
@@ -30,8 +31,7 @@ interface InstanceActionsProps {
 export function InstanceActions({
   instance,
   loading,
-  snapshotReady,
-  isDeploying,
+  dataReady,
   isDeleting,
   onStart,
   onStop,
@@ -43,40 +43,46 @@ export function InstanceActions({
   onViewLogs,
 }: InstanceActionsProps) {
   const isActive = instance.state !== 'stopped';
+  // Unknown state (daemon exists but cannot be queried): never offer
+  // stop/restart — the instance may still be running under the hung daemon.
+  const unknownReason = '守护进程暂时无法确认实例状态，已禁用操作；恢复后自动解锁';
+  const isUnknown = instance.state === 'unknown';
+  const isBuiltin = instance.id === BUILTIN_INSTANCE_ID;
+  const busyReason = instance.busy ? '实例正在使用中，请等待其完成' : '操作进行中，请稍后';
+  const canStop = isActive && !isUnknown && !loading;
+  const canRestart = isActive && !isUnknown && !loading;
+  const stopTitle = isUnknown ? unknownReason : !canStop ? busyReason : '停止';
+  const restartTitle = isUnknown ? unknownReason : !canRestart ? busyReason : '重启';
   const canOpenWebUI =
-    snapshotReady &&
-    instance.state === 'running' &&
-    instance.dashboard_enabled &&
-    !loading &&
-    !isDeploying;
+    dataReady && instance.state === 'running' && instance.dashboard_enabled && !loading;
 
-  const openWebUITitle = !snapshotReady
+  const openWebUITitle = !dataReady
     ? '数据加载中'
     : !instance.dashboard_enabled
       ? 'Dashboard 已禁用'
       : instance.state !== 'running'
         ? '实例未启动完成'
-        : loading || isDeploying
-          ? '操作进行中，请稍后'
+        : loading
+          ? busyReason
           : '打开 WebUI';
 
   return (
     <Space size="small">
       {isActive ? (
         <>
-          <Tooltip title="停止">
+          <Tooltip title={stopTitle}>
             <Button
               type="text"
               icon={<PauseCircleOutlined />}
-              loading={loading}
+              disabled={!canStop}
               onClick={() => onStop(instance.id)}
             />
           </Tooltip>
-          <Tooltip title="重启">
+          <Tooltip title={restartTitle}>
             <Button
               type="text"
               icon={<ReloadOutlined />}
-              loading={loading}
+              disabled={!canRestart}
               onClick={() => onRestart(instance.id)}
             />
           </Tooltip>
@@ -90,11 +96,12 @@ export function InstanceActions({
           </Tooltip>
         </>
       ) : (
-        <Tooltip title="启动">
+        <Tooltip title={loading ? busyReason : '启动'}>
           <Button
             type="text"
-            icon={<PlayCircleOutlined style={{ color: '#52c41a' }} />}
-            loading={loading || isDeploying}
+            aria-label="启动"
+            icon={<PlayCircleOutlined style={{ color: loading ? undefined : '#52c41a' }} />}
+            disabled={loading}
             onClick={() => onStart(instance.id)}
           />
         </Tooltip>
@@ -103,32 +110,43 @@ export function InstanceActions({
         <Button
           type="text"
           icon={<FolderOpenOutlined />}
-          disabled={isDeploying || isDeleting}
+          disabled={isDeleting}
           onClick={() => onOpenCoreFolder(instance)}
         />
       </Tooltip>
       <Tooltip title="查看日志">
         <Button
           type="text"
+          aria-label="查看日志"
           icon={<FileTextOutlined />}
-          disabled={isDeploying || isDeleting}
+          disabled={isDeleting}
           onClick={() => onViewLogs(instance)}
         />
       </Tooltip>
-      <Tooltip title="设置">
+      <Tooltip title={loading || isDeleting ? busyReason : '设置'}>
         <Button
           type="text"
           icon={<SettingOutlined />}
-          disabled={isActive || isDeploying}
+          disabled={loading || isDeleting}
           onClick={() => onEdit(instance)}
         />
       </Tooltip>
-      <Tooltip title="删除">
+      <Tooltip
+        title={
+          isBuiltin
+            ? '内置 default 实例不可删除'
+            : isActive
+              ? '实例运行中，无法删除'
+              : loading
+                ? '操作进行中，无法删除'
+                : '删除'
+        }
+      >
         <Button
           type="text"
           danger
           icon={<DeleteOutlined />}
-          disabled={isActive || isDeploying || isDeleting}
+          disabled={isActive || isBuiltin || isDeleting || loading}
           onClick={() => onDelete(instance)}
         />
       </Tooltip>

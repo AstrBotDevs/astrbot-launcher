@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useCallback } from 'react';
 import { Button, Card, Space, Tag, Typography, List, Drawer, Tooltip, Progress } from 'antd';
 import {
   DownloadOutlined,
@@ -6,25 +6,52 @@ import {
   ReloadOutlined,
   InfoCircleOutlined,
 } from '@ant-design/icons';
-import type { InstalledVersion, GitHubRelease } from '../types';
+import type { GitHubRelease } from '../types';
 import { api } from '../api';
 import { message } from '../antdStatic';
 import { SKIP_OPERATION, useOperationRunner } from '../hooks/useOperationRunner';
 import { useAppStore } from '../stores';
+import { useComponents, useConfig, useInstances, useReleases, useVersions } from '../hooks/useResources';
+import { invalidateLauncherState, queryClient, RELEASES_QUERY_KEY, RESOURCE_KEYS } from '../queryClient';
 import { handleApiError } from '../utils';
+import { enqueueInstall } from '../utils/opQueue';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { MarkdownContent } from '../components/MarkdownContent';
 import { PageHeader } from '../components/PageHeader';
+import { QueryStateAlert } from '../components/QueryStateAlert';
 import { OPERATION_KEYS } from '../constants';
 
 const { Text } = Typography;
 
+/** Why a component cannot be uninstalled right now, or null when it can.
+ * Mirrors how the launcher actually uses each component at runtime. */
+function componentInUseReason(componentId: string, instanceCount: number): string | null {
+  switch (componentId) {
+    case 'python':
+    case 'python_compat':
+      return instanceCount > 0 ? '已有实例正在使用 Python 运行时' : null;
+    case 'nodejs':
+      return instanceCount > 0 ? '已有实例正在使用 Node.js 环境' : null;
+    case 'uv':
+      return instanceCount > 0 ? '依赖同步正在使用 uv' : null;
+    default:
+      return null;
+  }
+}
+
 export default function Versions() {
-  const versions = useAppStore((s) => s.versions);
-  const components = useAppStore((s) => s.components);
-  const config = useAppStore((s) => s.config);
-  const appLoading = useAppStore((s) => s.loading);
-  const rebuildSnapshotFromDisk = useAppStore((s) => s.rebuildSnapshotFromDisk);
+  const {
+    data: versions = [],
+    isFetching: versionsFetching,
+    isLoading: versionsLoading,
+    isError: versionsError,
+    error: versionsQueryError,
+    refetch: refetchVersions,
+  } = useVersions();
+  const { data: instances = [] } = useInstances();
+  const { data: componentsSnapshot } = useComponents();
+  const components = componentsSnapshot?.components ?? [];
+  const { data: config } = useConfig();
   const operations = useAppStore((s) => s.operations);
   const downloadProgress = useAppStore((s) => s.downloadProgress);
   const clearDownloadProgress = useAppStore((s) => s.clearDownloadProgress);
@@ -33,53 +60,52 @@ export default function Versions() {
   const [detailRelease, setDetailRelease] = useState<GitHubRelease | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
   const [uninstallOpen, setUninstallOpen] = useState(false);
-  const [versionToUninstall, setVersionToUninstall] = useState<InstalledVersion | null>(null);
+  const [versionToUninstall, setVersionToUninstall] = useState<string | null>(null);
   const [componentUninstallOpen, setComponentUninstallOpen] = useState(false);
   const [componentToUninstall, setComponentToUninstall] = useState<{
     id: string;
     display_name: string;
   } | null>(null);
-  const [releases, setReleases] = useState<GitHubRelease[]>([]);
-  const releasesLoading = operations[OPERATION_KEYS.fetchReleases] || false;
+  // Remote releases come from the single shared query (see useReleases); the
+  // Versions page adds only a cache-bypassing force refresh on top.
+  const {
+    data: releasesData,
+    isFetching: releasesFetching,
+    isLoading: releasesInitialLoading,
+    isError: releasesError,
+    error: releasesQueryError,
+  } = useReleases();
+  const releases = releasesData ?? [];
+  const releasesLoading = releasesInitialLoading;
 
-  const fetchReleases = useCallback(
-    async (forceRefresh = false) => {
-      await runOperation({
-        key: OPERATION_KEYS.fetchReleases,
-        reloadAfter: false,
-        task: () => api.fetchReleases(forceRefresh),
-        onSuccess: (result) => {
-          setReleases(result);
-        },
-      });
-    },
-    [runOperation]
-  );
+  const forceRefreshReleases = useCallback(async () => {
+    const fresh = await api.fetchReleases(true);
+    queryClient.setQueryData(RELEASES_QUERY_KEY, fresh);
+  }, []);
 
   const refreshAll = useCallback(
     async (forceRefresh = false) => {
-      await Promise.all([rebuildSnapshotFromDisk(), fetchReleases(forceRefresh)]);
+      await Promise.all([
+        invalidateLauncherState(),
+        forceRefresh ? forceRefreshReleases() : queryClient.invalidateQueries({ queryKey: RELEASES_QUERY_KEY }),
+      ]);
     },
-    [rebuildSnapshotFromDisk, fetchReleases]
+    [forceRefreshReleases]
   );
-
-  useEffect(() => {
-    void fetchReleases();
-  }, [fetchReleases]);
 
   const handleInstall = useCallback(
     async (release: GitHubRelease) => {
       const key = OPERATION_KEYS.installVersion(release.tag_name);
       await runOperation({
         key,
-        reloadBefore: true,
+        invalidate: [RESOURCE_KEYS.versions],
         task: async () => {
-          const { versions: currentVersions } = useAppStore.getState();
-          if (currentVersions.some((v) => v.version === release.tag_name)) {
+          const currentVersions = await api.listVersions();
+          if (currentVersions.includes(release.tag_name)) {
             message.info(`版本 ${release.tag_name} 已下载`);
             return SKIP_OPERATION;
           }
-          await api.installVersion(release);
+          await enqueueInstall(release.tag_name, () => api.installVersion(release.tag_name));
         },
         onSuccess: () => {
           message.success(`版本 ${release.tag_name} 下载成功`);
@@ -94,19 +120,22 @@ export default function Versions() {
   );
 
   const doUninstall = useCallback(
-    async (version: InstalledVersion) => {
-      const key = OPERATION_KEYS.uninstallVersion(version.version);
+    async (version: string) => {
+      const key = OPERATION_KEYS.uninstallVersion(version);
       await runOperation({
         key,
-        reloadBefore: true,
+        invalidate: [RESOURCE_KEYS.versions],
         task: async () => {
-          const { versions: currentVersions } = useAppStore.getState();
-          if (!currentVersions.some((v) => v.version === version.version)) {
-            message.info(`版本 ${version.version} 已删除`);
+          const currentVersions = await api.listVersions();
+          if (!currentVersions.includes(version)) {
+            message.info(`版本 ${version} 已删除`);
             return SKIP_OPERATION;
           }
 
-          await api.uninstallVersion(version.version);
+          const warnings = await api.uninstallVersion(version);
+          for (const warning of warnings) {
+            message.warning(warning.message);
+          }
         },
         onSuccess: () => {
           message.success('已删除');
@@ -137,6 +166,7 @@ export default function Versions() {
 
       await runOperation({
         key,
+        invalidate: [RESOURCE_KEYS.components],
         task,
         onSuccess: (result) => {
           message.success(result);
@@ -155,6 +185,7 @@ export default function Versions() {
     const key = OPERATION_KEYS.uninstallComponent(componentToUninstall.id);
     await runOperation({
       key,
+      invalidate: [RESOURCE_KEYS.components],
       task: () => api.uninstallComponent(componentToUninstall.id),
       onSuccess: (result) => {
         message.success(result);
@@ -167,7 +198,7 @@ export default function Versions() {
     setComponentToUninstall(null);
   }, [componentToUninstall, runOperation]);
 
-  const isInstalled = (tagName: string) => versions.some((v) => v.version === tagName);
+  const isInstalled = (tagName: string) => versions.includes(tagName);
   const availableReleases = releases.filter((r) => !isInstalled(r.tag_name));
   const getInstalledRelease = (version: string) => releases.find((r) => r.tag_name === version);
 
@@ -189,7 +220,24 @@ export default function Versions() {
       <PageHeader
         title="版本管理"
         onRefresh={() => refreshAll(true)}
-        refreshLoading={appLoading || releasesLoading}
+        refreshLoading={versionsFetching || releasesFetching}
+      />
+
+      <QueryStateAlert
+        isError={versionsError}
+        isLoading={versionsLoading}
+        hasData={versions.length > 0}
+        error={versionsQueryError}
+        label="版本列表"
+        onRetry={() => refetchVersions()}
+      />
+      <QueryStateAlert
+        isError={releasesError}
+        isLoading={releasesInitialLoading}
+        hasData={releases.length > 0}
+        error={releasesQueryError}
+        label="远程版本列表"
+        onRetry={() => refreshAll(true)}
       />
 
       {/* Component Management */}
@@ -201,10 +249,11 @@ export default function Versions() {
               const installKey = OPERATION_KEYS.installComponent(comp.id);
               const reinstallKey = OPERATION_KEYS.reinstallComponent(comp.id);
               const uninstallKey = OPERATION_KEYS.uninstallComponent(comp.id);
-              const isInstalling = operations[installKey] || false;
-              const isReinstalling = operations[reinstallKey] || false;
-              const isUninstalling = operations[uninstallKey] || false;
+              const isInstalling = Boolean(operations[installKey]);
+              const isReinstalling = Boolean(operations[reinstallKey]);
+              const isUninstalling = Boolean(operations[uninstallKey]);
               const isComponentOperating = isInstalling || isReinstalling || isUninstalling;
+              const inUseReason = componentInUseReason(comp.id, instances.length);
               // During reinstall, backend may transiently report installed=false while files are replaced.
               // Keep UI in "installed/reinstall" branch to avoid button type flipping on route switches.
               const showAsInstalled = comp.installed || isReinstalling;
@@ -235,12 +284,12 @@ export default function Versions() {
                               onClick={() => runComponentInstallAction(comp.id, 'reinstall')}
                             />
                           </Tooltip>,
-                          <Tooltip title="卸载" key="uninstall">
+                          <Tooltip title={inUseReason ?? '卸载'} key="uninstall">
                             <Button
                               type="text"
                               danger
                               icon={<DeleteOutlined />}
-                              disabled={isComponentOperating}
+                              disabled={isComponentOperating || inUseReason !== null}
                               onClick={() => {
                                 setComponentToUninstall({
                                   id: comp.id,
@@ -298,9 +347,11 @@ export default function Versions() {
       <Card title="已下载的版本" size="small" style={{ marginBottom: 16 }}>
         <List
           dataSource={versions}
-          locale={{ emptyText: '暂无已下载的版本' }}
+          locale={{
+            emptyText: versionsError ? '版本列表加载失败，请重试' : '暂无已下载的版本',
+          }}
           renderItem={(item) => {
-            const release = getInstalledRelease(item.version);
+            const release = getInstalledRelease(item);
             return (
               <List.Item
                 actions={[
@@ -321,7 +372,7 @@ export default function Versions() {
                       type="text"
                       danger
                       icon={<DeleteOutlined />}
-                      disabled={uninstallOpen && versionToUninstall?.version === item.version}
+                      disabled={uninstallOpen && versionToUninstall === item}
                       onClick={() => {
                         setVersionToUninstall(item);
                         setUninstallOpen(true);
@@ -333,7 +384,7 @@ export default function Versions() {
                 <List.Item.Meta
                   title={
                     <Space>
-                      {release?.name || item.version}
+                      {release?.name || item}
                       {release?.prerelease && <Tag color="orange">预发行</Tag>}
                     </Space>
                   }
@@ -358,7 +409,7 @@ export default function Versions() {
             const opKey = OPERATION_KEYS.installVersion(key);
             const percent = getProgressPercent(key);
             const downloading = isDownloading(key);
-            const installing = operations[opKey] || false;
+            const installing = Boolean(operations[opKey]);
 
             return (
               <List.Item
@@ -462,12 +513,15 @@ export default function Versions() {
         content={
           <>
             <p>确定删除此版本？</p>
-            {versionToUninstall && <Text type="secondary">版本: {versionToUninstall.version}</Text>}
+            {versionToUninstall && <Text type="secondary">版本: {versionToUninstall}</Text>}
+            <p>
+              <Text type="secondary">使用该版本部署的实例不受影响，仍正常运行。</Text>
+            </p>
           </>
         }
         loading={
           versionToUninstall
-            ? operations[OPERATION_KEYS.uninstallVersion(versionToUninstall.version)] || false
+            ? Boolean(operations[OPERATION_KEYS.uninstallVersion(versionToUninstall)])
             : false
         }
         onConfirm={handleUninstall}
@@ -492,7 +546,7 @@ export default function Versions() {
         }
         loading={
           componentToUninstall
-            ? operations[OPERATION_KEYS.uninstallComponent(componentToUninstall.id)] || false
+            ? Boolean(operations[OPERATION_KEYS.uninstallComponent(componentToUninstall.id)])
             : false
         }
         onConfirm={handleComponentUninstall}
