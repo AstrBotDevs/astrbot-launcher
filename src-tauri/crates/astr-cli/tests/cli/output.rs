@@ -80,11 +80,16 @@ fn json_stream_emits_ndjson_events_and_terminal_frames() {
 
     // 4. `instance start` streams deploy progress + daemon log lines, then a result frame.
     let start_out = env.run_raw(&["instance", "start", "bot1", "--json-stream"]);
-    assert!(
-        start_out.status.success(),
-        "start failed: {}",
-        String::from_utf8_lossy(&start_out.stdout)
-    );
+    if !start_out.status.success() {
+        let logs = env.run_raw(&["instance", "logs", "bot1", "-n", "50"]);
+        panic!(
+            "start failed:\n{}\n{}\ninstance logs:\n{}\n{}",
+            String::from_utf8_lossy(&start_out.stdout),
+            String::from_utf8_lossy(&start_out.stderr),
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr),
+        );
+    }
     assert!(start_out.stderr.is_empty());
     let start_frames = parse_frames(&start_out.stdout);
     assert!(

@@ -32,9 +32,24 @@ fn build_python_archive() -> Vec<u8> {
     buf
 }
 
-fn build_uv_archive() -> Vec<u8> {
+fn build_uv_archive(archive_name: &str) -> Vec<u8> {
     let uv_exe = find_host_tool("uv");
     let uvx_exe = find_host_tool("uvx");
+
+    if archive_name.ends_with(".tar.gz") {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        tar.append_path_with_name(&uv_exe, "uv-dist/uv")
+            .expect("append uv");
+        tar.append_path_with_name(&uvx_exe, "uv-dist/uvx")
+            .expect("append uvx");
+        return tar
+            .into_inner()
+            .expect("finish uv tar")
+            .finish()
+            .expect("finish uv gzip");
+    }
+
     let uv_name = uv_exe.file_name().expect("uv name").to_string_lossy();
     let uvx_name = uvx_exe.file_name().expect("uvx name").to_string_lossy();
 
@@ -61,13 +76,13 @@ fn build_uv_archive() -> Vec<u8> {
 
 type SharedArchives = (Arc<Vec<u8>>, Arc<Vec<u8>>);
 
-fn shared_mock_archives() -> SharedArchives {
+fn shared_mock_archives(uv_asset_name: &str) -> SharedArchives {
     static ARCHIVES: std::sync::OnceLock<SharedArchives> = std::sync::OnceLock::new();
     ARCHIVES
         .get_or_init(|| {
             (
                 Arc::new(build_python_archive()),
-                Arc::new(build_uv_archive()),
+                Arc::new(build_uv_archive(uv_asset_name)),
             )
         })
         .clone()
@@ -99,10 +114,15 @@ impl MockReleaseServer {
         let py_asset_name = format!("cpython-3.12.8+20241206-{arch}-install_only_stripped.tar.gz");
         let uv_asset_name = astr_cli_lib::platform::get_uv_archive_name().expect("uv archive name");
 
-        let (python_tar_gz, uv_zip) = shared_mock_archives();
+        let (python_tar_gz, uv_archive) = shared_mock_archives(uv_asset_name);
         let core_zip = build_mock_version_zip(TEST_VERSION, false);
         let py_sha256 = sha256_hex(&python_tar_gz);
-        let uv_sha256 = sha256_hex(&uv_zip);
+        let uv_sha256 = sha256_hex(&uv_archive);
+        let uv_content_type = if uv_asset_name.ends_with(".zip") {
+            "application/zip"
+        } else {
+            "application/gzip"
+        };
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let port = listener.local_addr().expect("local addr").port();
@@ -145,7 +165,7 @@ impl MockReleaseServer {
                 {
                     "name": uv_asset_name,
                     "browser_download_url": raw_uv_url,
-                    "size": uv_zip.len(),
+                    "size": uv_archive.len(),
                     "digest": format!("sha256:{uv_sha256}"),
                 }
             ]
@@ -204,7 +224,7 @@ impl MockReleaseServer {
                 } else if path == "/https://api.github.com/repos/astral-sh/uv/releases/latest" {
                     ("200 OK", "application/json", &uv_release_json)
                 } else if path == uv_path {
-                    ("200 OK", "application/zip", &uv_zip)
+                    ("200 OK", uv_content_type, &uv_archive)
                 } else if path
                     .starts_with("/https://api.github.com/repos/AstrBotDevs/AstrBot/releases/tags/")
                 {

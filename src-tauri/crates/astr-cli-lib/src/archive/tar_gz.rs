@@ -69,7 +69,7 @@ where
                     let target = entry
                         .link_name()?
                         .ok_or_else(|| AppError::io("symlink entry missing link target"))?;
-                    let pending = queue_symlink(&resolved_out_path, target.as_ref(), dest_dir)?;
+                    let pending = queue_symlink(&out_path, target.as_ref(), dest_dir)?;
                     pending_symlinks.push(pending);
                 }
                 tar::EntryType::Link => {

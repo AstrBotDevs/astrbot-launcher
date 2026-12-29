@@ -37,6 +37,11 @@ jobs:
         platform: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libxdo-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
@@ -47,6 +52,16 @@ jobs:
       - name: Clippy
         working-directory: src-tauri
         run: cargo clippy --workspace --all-targets -- -D warnings
+      # The offline test fixtures stage host executables and package mock releases.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install uv for integration tests
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
       - name: Full workspace tests (incl. e2e)
         if: matrix.platform == 'ubuntu-latest'
         working-directory: src-tauri

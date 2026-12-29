@@ -2,13 +2,16 @@
 // Copyright (c) 2023-2025 Sean McArthur
 // Portions of this file are derived from hyper-util.
 
+use super::proxy::ProxySettings;
+#[cfg(target_os = "windows")]
 use super::proxy::{
-    ProxySchemeKind, ProxySettings, ProxySource, normalize_proxy_url_with_scheme,
-    proxy_scheme_kind_from_scheme,
+    ProxySchemeKind, ProxySource, normalize_proxy_url_with_scheme, proxy_scheme_kind_from_scheme,
 };
 
+#[cfg(target_os = "windows")]
 const LOCAL_NO_PROXY_ENTRIES: [&str; 4] = ["localhost", "127.0.0.1", "::1", ".local"];
 
+#[cfg(target_os = "windows")]
 #[derive(Clone, Copy)]
 enum ProxyAssignment {
     All,
@@ -16,6 +19,7 @@ enum ProxyAssignment {
     Https,
 }
 
+#[cfg(target_os = "windows")]
 fn normalize_no_proxy_entry(entry: &str) -> Vec<String> {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
@@ -38,6 +42,7 @@ fn normalize_no_proxy_entry(entry: &str) -> Vec<String> {
         .collect()
 }
 
+#[cfg(target_os = "windows")]
 fn join_no_proxy_entries<I, S>(entries: I) -> String
 where
     I: IntoIterator<Item = S>,
@@ -58,6 +63,7 @@ where
     normalized_entries.join(",")
 }
 
+#[cfg(target_os = "windows")]
 fn parse_proxy_url(
     assignment: ProxyAssignment,
     raw: &str,

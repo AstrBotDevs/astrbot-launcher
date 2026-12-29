@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use super::control::{force_kill, graceful_shutdown};
 use super::identity::{
     JobGuard, build_signal_allowlist, can_signal_expected_process, is_expected_process_alive,
-    is_process_alive, resolve_process_executable_path,
+    resolve_process_executable_path,
 };
 use super::port::{check_port_available, find_available_port, find_pids_listening_on_port};
-use super::spawn::{configure_spawn_std, is_windows_no_window_flag};
+use super::spawn::configure_spawn_std;
 use crate::error::ErrorKind;
 
 #[cfg(target_os = "windows")]
-use super::identity::executable_paths_match;
+use super::identity::{executable_paths_match, is_process_alive};
+#[cfg(target_os = "windows")]
+use super::spawn::is_windows_no_window_flag;
 
 #[test]
 #[cfg(target_os = "windows")]
@@ -175,6 +177,7 @@ async fn job_guard_and_spawn_configuration_work_for_child_process() {
 
 /// Bounded wait for a process to disappear; returns the final aliveness so
 /// failures can assert with a useful message.
+#[cfg(target_os = "windows")]
 async fn wait_until_dead(pid: u32, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {

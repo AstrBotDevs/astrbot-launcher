@@ -82,6 +82,7 @@ async fn terminate_failed_attempt(failed: FailedAttempt) -> Result<()> {
         reader_tasks,
     } = failed;
     // Dropping the job guard triggers KILL_ON_JOB_CLOSE on Windows.
+    #[cfg(target_os = "windows")]
     drop(_job_guard);
 
     let killed = if proc::can_signal_expected_process(pid, &allowed_executables) {

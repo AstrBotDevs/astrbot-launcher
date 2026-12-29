@@ -39,6 +39,8 @@ fn create_symlink(
             "cannot determine symlink type on Windows when target does not exist in archive",
         )
     })?;
+    // Windows stores the relative target with native separators in the reparse point.
+    let target: PathBuf = target.components().collect();
     let result = match target_kind {
         SymlinkTargetKind::Dir => std::os::windows::fs::symlink_dir(target, link_path),
         SymlinkTargetKind::File => std::os::windows::fs::symlink_file(target, link_path),
@@ -79,17 +81,6 @@ fn create_hard_link(target: &Path, link_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn resolve_relative_symlink_target(
-    out_path: &Path,
-    target: &Path,
-    dest_dir: &Path,
-) -> Result<PathBuf> {
-    let parent = out_path
-        .parent()
-        .ok_or_else(|| AppError::io("symlink entry has no parent directory"))?;
-    resolve_within_dir(dest_dir, &parent.join(target))
-}
-
 pub(super) fn queue_symlink(
     out_path: &Path,
     target: &Path,
@@ -97,10 +88,17 @@ pub(super) fn queue_symlink(
 ) -> Result<QueuedSymlink> {
     validate_rel_link_target(target, "symlink")?;
 
-    // Validate the target path upfront; actual symlink creation is deferred.
-    let resolved_target = resolve_relative_symlink_target(out_path, target, dest_dir)?;
+    let parent = out_path
+        .parent()
+        .ok_or_else(|| AppError::io("symlink entry has no parent directory"))?;
+    let name = out_path
+        .file_name()
+        .ok_or_else(|| AppError::io("symlink entry has no file name"))?;
+    // Preserve the link name when the destination is already a symlink.
+    let parent = resolve_within_dir(dest_dir, parent)?;
+    let resolved_target = resolve_within_dir(dest_dir, &parent.join(target))?;
     Ok(QueuedSymlink {
-        out_path: out_path.to_path_buf(),
+        out_path: parent.join(name),
         target: target.to_path_buf(),
         resolved_target,
     })

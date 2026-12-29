@@ -27,6 +27,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import TCPServer
 
 host = os.environ.get("DASHBOARD_HOST", "127.0.0.1")
 port = int(os.environ.get("DASHBOARD_PORT", "0"))
@@ -68,7 +69,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-server = HTTPServer((host, port), Handler)
+class MockHTTPServer(HTTPServer):
+    def server_bind(self):
+        # HTTPServer normally looks up an FQDN here. The offline fixture only
+        # needs the bound address and port.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+server = MockHTTPServer((host, port), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
 # Tests locate the foreground child through this pidfile (the launcher
@@ -197,12 +205,12 @@ pub(crate) fn build_mock_version_zip(version: &str, with_requirements: bool) -> 
 /// `create_venv` can build a real virtualenv without network access.
 pub fn stage_host_python(data_dir: &Path) {
     let py_exe = find_host_python();
-    let py_home = py_exe.parent().expect("python parent dir");
     let target = data_dir.join("components").join("python").join("py312");
     fs::create_dir_all(target.parent().expect("py312 parent")).expect("create python dir");
 
     #[cfg(windows)]
     {
+        let py_home = py_exe.parent().expect("python parent dir");
         // Directory junction needs no administrator privileges and keeps the
         // interpreter next to its real stdlib/DLLs.
         let status = StdCommand::new("cmd")

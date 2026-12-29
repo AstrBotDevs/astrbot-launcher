@@ -11,10 +11,12 @@ use std::time::Instant;
 use crate::proc;
 use crate::sync::lock_mutex_recover;
 
+#[cfg(target_os = "windows")]
+use super::ALIVE_EXIT_THRESHOLD;
 use super::run::RunId;
 use super::state::apply_slot_event;
 use super::transition::{LifecycleEvent, SlotKind};
-use super::{ALIVE_EXIT_THRESHOLD, MONITOR_INTERVAL, Supervisor};
+use super::{MONITOR_INTERVAL, Supervisor};
 
 struct LiveSnapshot {
     id: String,

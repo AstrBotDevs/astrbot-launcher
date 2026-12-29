@@ -1,18 +1,23 @@
 //! Graceful shutdown and PID-reuse-safe forced termination.
 
 use std::path::{Path, PathBuf};
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 use std::process::Stdio;
 #[cfg(target_os = "windows")]
 use std::time::Duration;
 
-use crate::error::{AppError, Result};
+#[cfg(not(unix))]
+use crate::error::AppError;
+use crate::error::Result;
 
+use super::identity::prepare_signal;
+#[cfg(target_os = "windows")]
 use super::identity::{
-    can_signal_expected_process, executable_paths_match, normalize_executable_path, prepare_signal,
+    can_signal_expected_process, executable_paths_match, normalize_executable_path,
 };
 #[cfg(unix)]
 use super::libc_api;
+#[cfg(target_os = "windows")]
 use super::spawn::{configure_spawn, configure_spawn_std};
 #[cfg(target_os = "windows")]
 use super::win_api;

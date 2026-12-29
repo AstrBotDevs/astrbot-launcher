@@ -55,7 +55,7 @@ where
             if entry.is_symlink() {
                 let mut target = String::new();
                 entry.read_to_string(&mut target)?;
-                let pending = queue_symlink(&resolved_out_path, Path::new(&target), dest_dir)?;
+                let pending = queue_symlink(&out_path, Path::new(&target), dest_dir)?;
                 pending_symlinks.push(pending);
             } else {
                 let is_dir = entry.is_dir();
