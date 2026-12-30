@@ -9,6 +9,7 @@
 // ── Domain services ──────────────────────────────────────────────────────────
 pub mod backup;
 pub mod component;
+pub mod dev;
 pub mod download;
 pub mod github;
 pub mod instance;

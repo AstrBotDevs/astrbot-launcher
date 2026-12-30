@@ -1,0 +1,7 @@
+from astrbot_plugin import MessageEvent, Star, on
+
+
+class {class_name}(Star):
+    @on.command("{command}")
+    async def greet(self, event: MessageEvent):
+        yield event.plain_result(f"Hello, {{event.message.sender.name}}!")

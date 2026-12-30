@@ -1,0 +1,7 @@
+from astrbot_plugin import Star, hooks
+
+
+class {class_name}(Star):
+    @hooks.llm_request()
+    async def observe(self, request: hooks.LLMRequest) -> None:
+        self.logger.info("LLM request for model %s", request.model or "default")
