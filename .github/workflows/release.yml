@@ -282,3 +282,168 @@ jobs:
           prerelease: false
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
+
+  build-astr:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'macos-latest'
+            target: 'aarch64-apple-darwin'
+          - platform: 'macos-latest'
+            target: 'x86_64-apple-darwin'
+          - platform: 'ubuntu-22.04'
+            target: 'x86_64-unknown-linux-gnu'
+          - platform: 'ubuntu-22.04-arm'
+            target: 'aarch64-unknown-linux-gnu'
+          - platform: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+          - platform: 'windows-11-arm'
+            target: 'aarch64-pc-windows-msvc'
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build astr CLI
+        working-directory: src-tauri
+        env:
+          ASTR_BUILD_VERSION: ${{ github.ref_name }}
+        run: cargo build --release -p astr-cli --bin astr --locked --target ${{ matrix.target }}
+
+      - name: Package astr CLI archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET_NAME: astr-${{ matrix.target }}.tar.gz
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *windows* ]]; then
+            BIN_NAME="astr.exe"
+          else
+            BIN_NAME="astr"
+          fi
+          mkdir -p stage-pkg
+          cp "src-tauri/target/$TARGET/release/$BIN_NAME" "stage-pkg/$BIN_NAME"
+          tar -czf "$ASSET_NAME" -C stage-pkg "$BIN_NAME"
+          tar -tzf "$ASSET_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astr-cli-${{ matrix.target }}
+          path: astr-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish-astr-cli:
+    needs: [publish-tauri, build-astr]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup node
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Install signing dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download astr CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: astr-cli-*
+          path: cli-dist
+          merge-multiple: true
+
+      - name: Sign astr CLI archives
+        env:
+          CI: 'true'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for f in cli-dist/*.tar.gz; do
+            pnpm tauri signer sign "$f"
+          done
+
+      - name: Merge CLI packages into latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release download "$TAG_NAME" --repo "$REPO_FULL_NAME" --pattern latest.json --dir cli-dist --clobber
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import re
+
+          platform_keys = {
+              "aarch64-apple-darwin": "cli-darwin-aarch64",
+              "x86_64-apple-darwin": "cli-darwin-x86_64",
+              "x86_64-unknown-linux-gnu": "cli-linux-x86_64",
+              "aarch64-unknown-linux-gnu": "cli-linux-aarch64",
+              "x86_64-pc-windows-msvc": "cli-windows-x86_64",
+              "aarch64-pc-windows-msvc": "cli-windows-aarch64",
+          }
+
+          with open("src-tauri/crates/astr-cli-lib/src/ipc/protocol.rs", encoding="utf-8") as f:
+              match = re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", f.read())
+          if not match:
+              raise SystemExit("PROTOCOL_VERSION not found in ipc/protocol.rs")
+          protocol_version = int(match.group(1))
+
+          manifest_path = "cli-dist/latest.json"
+          with open(manifest_path, encoding="utf-8") as f:
+              manifest = json.load(f)
+          platforms = manifest.setdefault("platforms", {})
+
+          tag = os.environ["TAG_NAME"]
+          repo = os.environ["REPO_FULL_NAME"]
+          archives = sorted(glob.glob("cli-dist/astr-*.tar.gz"))
+          if not archives:
+              raise SystemExit("No CLI archives found in cli-dist/")
+
+          for archive in archives:
+              target = os.path.basename(archive)[len("astr-"):-len(".tar.gz")]
+              key = platform_keys.get(target)
+              if not key:
+                  raise SystemExit(f"Unexpected CLI target: {target}")
+              with open(archive + ".sig", encoding="utf-8") as sf:
+                  signature = sf.read().strip()
+              asset_name = os.path.basename(archive)
+              platforms[key] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{asset_name}",
+                  "signature": signature,
+                  "protocol_version": protocol_version,
+              }
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print("Merged CLI platforms:", sorted(platforms.keys()))
+          PY
+
+      - name: Upload CLI packages and updated latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          REPO_FULL_NAME: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release upload "$TAG_NAME" --repo "$REPO_FULL_NAME" --clobber \
+            cli-dist/*.tar.gz \
+            cli-dist/*.tar.gz.sig \
+            cli-dist/latest.json

@@ -1,6 +1,6 @@
 [package]
 name = "astr-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Command-line deployment and lifecycle manager for AstrBot"
 license = "MIT"

@@ -55,7 +55,7 @@ pub(crate) fn begin(paths: &Paths, state: DaemonTransition) {
 }
 
 /// Clear the marker now that the transition is over. Best-effort.
-pub(crate) fn end(paths: &Paths) {
+pub fn end(paths: &Paths) {
     let _ = fs::remove_file(marker_path(paths));
 }
 

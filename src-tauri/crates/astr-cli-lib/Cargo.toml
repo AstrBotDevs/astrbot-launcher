@@ -10,6 +10,7 @@ default = []
 launcher-import = ["dep:redb"]
 
 [dependencies]
+base64 = { workspace = true }
 blake3 = "1.8.9"
 chrono = { workspace = true }
 dirs = { workspace = true }
@@ -18,6 +19,7 @@ fs4 = "1.1.1"
 futures-util = { workspace = true }
 interprocess = { version = "2.4.11", features = ["tokio"] }
 log = { workspace = true }
+minisign-verify = "0.2.5"
 nanoid = { workspace = true }
 portpicker = { workspace = true }
 redb = { workspace = true, optional = true }

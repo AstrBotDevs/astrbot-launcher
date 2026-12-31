@@ -66,6 +66,7 @@ fn command_surface_disables_help_subcommand() {
         &["instance", "-h"][..],
         &["instance", "start", "-h"][..],
         &["version", "--help"][..],
+        &["update", "--help"][..],
         &["daemon", "-h"][..],
     ] {
         let mut cmd = astr();

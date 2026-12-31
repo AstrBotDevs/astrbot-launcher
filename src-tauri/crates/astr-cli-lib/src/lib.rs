@@ -15,6 +15,7 @@ pub mod instance;
 pub mod maintenance;
 pub mod ops;
 pub mod runtime;
+pub mod self_update;
 
 // ── Daemon & process supervision ─────────────────────────────────────────────
 pub mod daemon;
