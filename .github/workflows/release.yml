@@ -5,6 +5,10 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare-release:
     needs: verify
@@ -144,11 +148,14 @@ jobs:
             });
             let draft = releases.find(r => r.tag_name === currentTag);
             if (draft && !draft.draft) throw new Error(`${currentTag} is already published`);
+            const name = `[Building] App ${currentTag}`;
             if (!draft) {
               const {data} = await github.rest.repos.createRelease({
-                owner, repo, tag_name: currentTag, name: `App ${currentTag}`, body, draft: true,
+                owner, repo, tag_name: currentTag, name, body, draft: true,
               });
               draft = data;
+            } else {
+              await github.rest.repos.updateRelease({owner, repo, release_id: draft.id, name});
             }
             core.setOutput('release_id', draft.id);
             core.setOutput('release_body', draft.body || body);
@@ -422,3 +429,33 @@ jobs:
           gh release upload "$GITHUB_REF_NAME" --clobber \
             cli-dist/*.tar.gz cli-dist/*.tar.gz.sig cli-dist/astr.json \
             cli-dist/install.sh cli-dist/install.ps1
+
+  finalize-draft:
+    needs: [prepare-release, publish-tauri, publish-astr-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check both distributions before marking the draft ready for manual publication
+        uses: actions/github-script@v7
+        env:
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const release_id = Number(process.env.RELEASE_ID);
+            const {data} = await github.rest.repos.getRelease({owner, repo, release_id});
+            if (!data.draft || data.tag_name !== process.env.GITHUB_REF_NAME) {
+              throw new Error('Expected a draft for the current tag');
+            }
+            const names = new Set(data.assets.filter(a => a.state === 'uploaded' && a.size > 0).map(a => a.name));
+            const packages = [...names].filter(n => n.startsWith('astr-') && n.endsWith('.tar.gz'));
+            if (packages.length !== 6) throw new Error('Expected six standalone CLI packages');
+            const required = ['latest.json', 'astr.json', 'install.sh', 'install.ps1', ...packages.map(n => n + '.sig')];
+            for (const name of required) {
+              if (!names.has(name)) throw new Error(`Missing release asset: ${name}`);
+            }
+            // Only change the title. Publication stays manual.
+            await github.rest.repos.updateRelease({
+              owner, repo, release_id, name: `App ${data.tag_name}`,
+            });

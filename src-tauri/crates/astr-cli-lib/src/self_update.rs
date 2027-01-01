@@ -20,7 +20,7 @@ use crate::ipc::protocol::PROTOCOL_VERSION;
 use crate::locking::FileLock;
 use crate::network::index_url::wrap_with_proxy;
 use crate::network::net::{
-    ensure_success_status, fetch_json, format_reqwest_error, send_get_download,
+    ensure_success_status, format_reqwest_error, send_get, send_get_download,
 };
 use crate::network::{MAINLAND_ASTRBOT_DOWNLOAD_PROXY, mainland_acceleration};
 use crate::paths::Paths;
@@ -32,7 +32,8 @@ pub const DEFAULT_MANIFEST_URL: &str =
 /// Inner base64 line of the minisign public key configured in `tauri.conf.json`.
 pub const DEFAULT_UPDATE_PUBKEY: &str = "RWTPGK9bSRxNXFw+hHW3/cM1xJ0CWsv60nJt6ohnD5KM+AVejjRnmksu";
 
-const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -151,7 +152,13 @@ async fn fetch_manifest(
 ) -> Result<CliReleaseManifest> {
     let mut last_err = None;
     for url in url_candidates(config, raw_url) {
-        match fetch_json(client, &url).await {
+        let response = send_get(client, &url, true).await;
+        match read_limited(response, &url, MAX_MANIFEST_BYTES)
+            .await
+            .and_then(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| AppError::network(format!("Invalid astr.json: {e}")))
+            }) {
             Ok(manifest) => return Ok(manifest),
             Err(e) => last_err = Some(e),
         }
@@ -269,7 +276,12 @@ pub async fn apply_self_update(
     let binary_bytes = extract_astr_binary(&archive_bytes, expected_binary_name())?;
     // The daemon may belong to the GUI or another CLI. Never stop it or change
     // its transition marker just to replace our own executable.
-    let _update = FileLock::try_acquire(paths, "cli-update")?;
+    let _update = lock_installation(&plan.target_exe)?;
+    if !has_version(&plan.target_exe, &plan.current_version).await {
+        return Err(AppError::other(
+            "The installed astr changed or cannot be verified. Run `astr update` again.",
+        ));
+    }
     result.daemon_was_running = FileLock::is_held(paths, "daemon")?;
     let staged_path = stage_binary(&plan.target_exe, &binary_bytes, &plan.latest_version).await?;
 
@@ -278,16 +290,10 @@ pub async fn apply_self_update(
         "install",
         format!("Installing astr {}...", plan.latest_version),
     );
-    let stale_backup = match replace_binary(&plan.target_exe, &staged_path) {
-        Ok(stale) => stale,
-        Err(e) => {
-            let _ = fs::remove_file(&staged_path);
-            return Err(e);
-        }
-    };
-
-    let _ = fs::remove_file(&stale_backup);
-    cleanup_stale_binaries(&plan.target_exe);
+    if let Err(error) = replace_binary(&plan.target_exe, &staged_path) {
+        let _ = fs::remove_file(&staged_path);
+        return Err(error);
+    }
     result.updated = true;
     result.current_version = plan.latest_version.clone();
 
@@ -314,7 +320,8 @@ async fn download_and_verify_archive(
 ) -> Result<Vec<u8>> {
     let mut last_err = None;
     for url in url_candidates(config, &asset.url) {
-        match download_once(client, &url).await {
+        let response = send_get_download(client, &url).await;
+        match read_limited(response, &url, MAX_ARCHIVE_BYTES).await {
             Ok(bytes) => match verify_archive_signature(&bytes, &asset.signature, pubkey_base64) {
                 Ok(()) => return Ok(bytes),
                 Err(e) => last_err = Some(e),
@@ -325,26 +332,33 @@ async fn download_and_verify_archive(
     Err(last_err.unwrap_or_else(|| AppError::network("Failed to download CLI update package")))
 }
 
-async fn download_once(client: &Client, url: &str) -> Result<Vec<u8>> {
-    let resp = send_get_download(client, url)
-        .await
-        .map_err(|e| AppError::network(format_reqwest_error(&e)))?;
-    ensure_success_status(&resp, |detail| AppError::network_with_url(url, detail))?;
-    if let Some(len) = resp.content_length()
-        && len > MAX_ARCHIVE_BYTES
+/// Bound each response while streaming, including chunked transfers without a length.
+async fn read_limited(
+    response: reqwest::Result<reqwest::Response>,
+    url: &str,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut response = response.map_err(|e| AppError::network(format_reqwest_error(&e)))?;
+    ensure_success_status(&response, |detail| AppError::network_with_url(url, detail))?;
+    let too_large = || AppError::network(format!("CLI update response exceeds {limit} bytes"));
+    if response
+        .content_length()
+        .is_some_and(|len| len > limit as u64)
     {
-        return Err(AppError::other(format!(
-            "CLI update package is unexpectedly large ({len} bytes)"
-        )));
+        return Err(too_large());
     }
-    let bytes = resp
-        .bytes()
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|e| AppError::network(format_reqwest_error(&e)))?;
-    if bytes.len() as u64 > MAX_ARCHIVE_BYTES {
-        return Err(AppError::other("CLI update package exceeds size limit"));
+        .map_err(|e| AppError::network(format_reqwest_error(&e)))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 pub fn verify_archive_signature(
@@ -410,8 +424,6 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8], version: &str) -> Result<
             target_exe.display()
         ))
     })?;
-    fs::create_dir_all(dir)?;
-    cleanup_stale_binaries(target_exe);
 
     let ext = if cfg!(windows) { ".exe" } else { "" };
     let staged = dir.join(format!(
@@ -443,19 +455,7 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8], version: &str) -> Result<
         )));
     }
 
-    let check = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::process::Command::new(&staged)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await;
-    let ok = matches!(check, Ok(Ok(output)) if output.status.success()
-        && String::from_utf8_lossy(&output.stdout).split_whitespace().next_back() == Some(version));
-    if !ok {
+    if !has_version(&staged, version).await {
         let _ = fs::remove_file(&staged);
         return Err(AppError::process(format!(
             "Staged update binary failed its --version check (expected {version}): {}",
@@ -466,66 +466,45 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8], version: &str) -> Result<
     Ok(staged)
 }
 
-/// Atomically swap `staged` into `target_exe`, moving any previous binary aside.
-///
-/// On Windows a running executable cannot be deleted or overwritten, but it can
-/// be renamed on the same volume. Callers must place `staged` on the same volume
-/// as `target_exe`. Leave any running daemon on its existing image.
-fn replace_binary(target_exe: &Path, staged: &Path) -> Result<PathBuf> {
-    let dir = target_exe
-        .parent()
-        .ok_or_else(|| AppError::io("Target binary has no parent directory"))?;
-    let file_name = target_exe
-        .file_name()
-        .ok_or_else(|| AppError::io("Target binary has no file name"))?;
-
-    let mut stale_name = file_name.to_os_string();
-    stale_name.push(format!(".stale-{}", uuid::Uuid::new_v4().simple()));
-    let stale_path = dir.join(stale_name);
-
-    let had_existing = fs::symlink_metadata(target_exe).is_ok();
-    if had_existing {
-        fs::rename(target_exe, &stale_path).map_err(|e| {
-            AppError::process_locking(format!(
-                "Cannot replace {}: {e}. If locked, stop the daemon manually when convenient and retry.",
-                target_exe.display()
-            ))
-        })?;
-    }
-
-    if let Err(e) = fs::rename(staged, target_exe) {
-        if had_existing {
-            let _ = fs::rename(&stale_path, target_exe);
-        }
-        return Err(AppError::io(format!(
-            "Failed to move staged binary into {}: {e}",
-            target_exe.display()
-        )));
-    }
-
-    Ok(stale_path)
+async fn has_version(exe: &Path, version: &str) -> bool {
+    let check = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::process::Command::new(exe)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    matches!(check, Ok(Ok(output)) if output.status.success()
+        && String::from_utf8_lossy(&output.stdout).split_whitespace().next_back() == Some(version))
 }
 
-fn cleanup_stale_binaries(target_exe: &Path) {
-    let Some(dir) = target_exe.parent() else {
-        return;
-    };
-    let Some(file_name) = target_exe.file_name().map(|n| n.to_string_lossy()) else {
-        return;
-    };
-    let prefix = format!("{file_name}.stale-");
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .strip_prefix(&prefix)
-                .is_some_and(|id| id.len() == 32 && uuid::Uuid::parse_str(id).is_ok())
-            {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
+/// Independent of --data-dir. Keep the lock file in place so every updater
+/// opens the same inode even after replacing the executable or releasing the lock.
+fn lock_installation(target: &Path) -> Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(target.with_file_name(".astr-update.lock"))?;
+    file.try_lock().map_err(|e| {
+        AppError::process_locking(format!("Cannot lock {} for update: {e}", target.display()))
+    })?;
+    Ok(file)
+}
+
+/// Use one same-directory rename. If the OS cannot replace an in-use file,
+/// preserve the working installation and let the user choose when to retry.
+fn replace_binary(target_exe: &Path, staged: &Path) -> Result<()> {
+    fs::rename(staged, target_exe).map_err(|e| {
+        AppError::process_locking(format!(
+            "Cannot replace {}: {e}. If locked, stop the daemon manually when convenient and retry.",
+            target_exe.display()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -654,35 +633,57 @@ mod tests {
     }
 
     #[test]
-    fn replace_binary_swaps_atomically_and_sweeps_stale_files() {
+    fn updates_lock_the_installation_and_failed_rename_preserves_the_binary() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join(expected_binary_name());
         let staged = dir.path().join("staged-bin");
         fs::write(&target, b"old-binary").expect("write old");
         fs::write(&staged, b"new-binary").expect("write staged");
 
-        let stale = replace_binary(&target, &staged).expect("replace binary");
+        let guard = lock_installation(&target).expect("first updater");
+        assert!(lock_installation(&target).is_err());
+        replace_binary(&target, &staged).expect("replace binary");
+        assert!(lock_installation(&target).is_err());
+        drop(guard);
+        assert!(lock_installation(&target).is_ok());
         assert_eq!(fs::read(&target).expect("read new"), b"new-binary");
-        assert_eq!(fs::read(&stale).expect("read stale"), b"old-binary");
         assert!(!staged.exists());
 
         replace_binary(&target, &dir.path().join("missing-staged"))
             .expect_err("missing staged fails and restores original");
         assert_eq!(fs::read(&target).expect("original restored"), b"new-binary");
 
-        let unrelated = dir
-            .path()
-            .join(format!("{}.stale-manual", expected_binary_name()));
-        fs::write(&unrelated, b"manual backup").expect("write unrelated file");
-        cleanup_stale_binaries(&target);
-        assert!(!stale.exists());
-        assert!(unrelated.exists());
-        assert_eq!(fs::read(&target).expect("target intact"), b"new-binary");
-
         assert!(is_inside_app_bundle(Path::new(
             "/Applications/Foo.app/Contents/MacOS/astr"
         )));
         assert!(!is_inside_app_bundle(Path::new("/usr/local/bin/astr")));
+    }
+
+    #[tokio::test]
+    async fn chunked_download_limit_is_enforced_without_content_length() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("address"));
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0; 4096];
+            let _ = stream.read(&mut buf).await.expect("request");
+            stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n").await.expect("response");
+        });
+        let response = Client::builder()
+            .no_proxy()
+            .build()
+            .expect("client")
+            .get(&url)
+            .send()
+            .await;
+        let err = read_limited(response, &url, 5)
+            .await
+            .expect_err("response over limit");
+        assert!(err.message().contains("exceeds 5 bytes"));
+        server.await.expect("fixture server");
     }
 
     #[cfg(unix)]
@@ -816,7 +817,7 @@ mod tests {
         let config = AppConfig::load(&paths).expect("config");
         let client = crate::network::build_http_client_from_config(&config).expect("client");
         let target = dir.path().join(expected_binary_name());
-        fs::write(&target, b"#!/bin/sh\necho old\n").expect("write target");
+        fs::write(&target, b"#!/bin/sh\necho astr 1.0.0\n").expect("write target");
         {
             use std::os::unix::fs::PermissionsExt as _;
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
@@ -844,7 +845,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::Other);
         assert_eq!(
             fs::read(&target).expect("untouched target"),
-            b"#!/bin/sh\necho old\n"
+            b"#!/bin/sh\necho astr 1.0.0\n"
         );
 
         // Simulate an active daemon. A self-update must not try to acquire
@@ -881,6 +882,19 @@ mod tests {
             Some(DaemonTransition::Stopping)
         );
         assert!(FileLock::is_held(&paths, "daemon").expect("still running"));
+
+        // A plan made before the successful update must not replace it a second time.
+        let stale = apply_self_update(
+            &client,
+            &config,
+            &paths,
+            &crate::progress::NullSink,
+            &options,
+            &plan,
+        )
+        .await
+        .expect_err("stale plan");
+        assert!(stale.message().contains("installed astr changed"));
 
         // Re-checking at the new version reports already latest.
         options.current_version = "9.9.9".to_string();
