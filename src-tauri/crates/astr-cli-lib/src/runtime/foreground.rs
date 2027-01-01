@@ -44,7 +44,7 @@ pub async fn run_foreground(
 
     let mut cmd = build_foreground_command(&spec);
     #[cfg(unix)]
-    _instance_lock.inherit(&mut cmd);
+    _instance_lock.guard_child(&mut cmd)?;
     // Create the kill-on-close job BEFORE spawning: a creation failure aborts
     // here (before any process exists, with the RAII lock still held), and
     // the child can be assigned the instant it exists. The residual

@@ -35,6 +35,16 @@ impl Drop for TestProcess {
     }
 }
 
+fn crash_daemon(env: &TestEnv) {
+    let daemon = TestProcess::capture(&env.status_json()["daemon"]["pid"]);
+    drop(daemon); // SIGKILL only the daemon, leaving Core in its own process group.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while env.status_json()["daemon"]["health"] != "offline" {
+        assert!(Instant::now() < deadline, "daemon did not exit");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 #[test]
 fn daemon_crash_does_not_release_a_live_core_for_maintenance() {
     let env = TestEnv::new();
@@ -47,13 +57,7 @@ fn daemon_crash_does_not_release_a_live_core_for_maintenance() {
         "--start",
     ]);
     let core = TestProcess::capture(&env.instance_row("orphan")["pid"]);
-    let daemon = TestProcess::capture(&env.status_json()["daemon"]["pid"]);
-    drop(daemon); // SIGKILL only the daemon, leaving Core in its own process group.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while env.status_json()["daemon"]["health"] != "offline" {
-        assert!(Instant::now() < deadline, "daemon did not exit");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    crash_daemon(&env);
     assert!(TestEnv::pid_alive(core.pid));
     assert_eq!(env.instance_row("orphan")["busy"], true);
     for op in ["repair", "remove", "stop", "start", "restart"] {
@@ -74,12 +78,22 @@ fn daemon_crash_does_not_release_a_live_core_for_maintenance() {
             .status
             .success()
     );
+    // A stop cancels queued restoration, even though this daemon cannot
+    // signal the previous daemon's Core or claim that it has stopped.
+    assert!(
+        !env.run_raw(&["instance", "stop", "orphan"])
+            .status
+            .success()
+    );
+    assert!(TestEnv::pid_alive(core.pid));
     drop(core);
     let deadline = Instant::now() + Duration::from_secs(5);
     while env.instance_row("orphan")["busy"] == true {
         assert!(Instant::now() < deadline, "Core lock not released");
         std::thread::sleep(Duration::from_millis(50));
     }
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(env.instance_row("orphan")["state"], "stopped");
     env.run_ok(&["instance", "remove", "orphan", "--yes"]);
 }
 
@@ -144,4 +158,60 @@ os.execl("/bin/sleep", "sleep", "60")
     assert_eq!(env.instance_row("default")["pid"], core.pid);
     env.run_ok(&["instance", "stop", "--force"]);
     assert!(!TestEnv::pid_alive(core.pid));
+}
+
+#[test]
+fn descendant_with_inherited_descriptors_does_not_keep_core_busy() {
+    let env = TestEnv::new();
+    let core = start_script(
+        &env,
+        r#"import subprocess, time
+from pathlib import Path
+helper = subprocess.Popen(["/bin/sleep", "90"], close_fds=False, start_new_session=True,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path("helper.pid").write_text(str(helper.pid))
+print("AstrBot started.", flush=True)
+time.sleep(90)
+"#,
+    );
+    let pid = std::fs::read_to_string(env.data_dir.join("instances/default/core/helper.pid"))
+        .expect("read descendant pid");
+    let helper = TestProcess::capture(&serde_json::from_str(&pid).expect("descendant pid"));
+    env.run_ok(&["instance", "stop", "--force"]);
+    assert!(!TestEnv::pid_alive(core.pid));
+    assert!(
+        TestEnv::pid_alive(helper.pid),
+        "descendant must outlive Core"
+    );
+    assert_eq!(env.instance_row("default")["state"], "stopped");
+    env.run_ok(&["instance", "rebuild"]);
+}
+
+#[test]
+fn replacement_daemon_restores_only_after_surviving_core_exits() {
+    let env = TestEnv::new();
+    env.run_ok(&["instance", "start"]);
+    let core = TestProcess::capture(&env.instance_row("default")["pid"]);
+    crash_daemon(&env);
+    env.run_ok(&["daemon", "start"]);
+    std::thread::sleep(Duration::from_millis(1200));
+    let row = env.instance_row("default");
+    assert_eq!(row["busy"], true);
+    assert!(row["pid"].is_null());
+    assert!(TestEnv::pid_alive(core.pid));
+    let old_pid = core.pid;
+    drop(core);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let row = env.instance_row("default");
+        if row["state"] == "running" {
+            let new_pid = row["pid"].as_u64().expect("restored Core PID") as u32;
+            assert_ne!(new_pid, old_pid);
+            assert!(TestEnv::pid_alive(new_pid));
+            break;
+        }
+        assert!(Instant::now() < deadline, "instance never restored: {row}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    env.run_ok(&["instance", "stop"]);
 }

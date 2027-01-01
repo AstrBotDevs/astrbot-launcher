@@ -190,7 +190,7 @@ impl Supervisor {
         let child = entry.process.as_ref().and_then(|p| p.child.as_ref());
         RuntimeInstanceInfo {
             instance_id: instance_id.to_string(),
-            state: if child.is_some_and(|child| child.lost_waiter()) {
+            state: if child.is_some_and(|child| child.status_unknown()) {
                 InstanceState::Unknown
             } else {
                 entry.kind.as_state()

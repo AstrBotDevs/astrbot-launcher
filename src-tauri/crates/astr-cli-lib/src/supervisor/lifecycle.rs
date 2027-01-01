@@ -33,6 +33,21 @@ impl Supervisor {
         Ok(info)
     }
 
+    /// A deferred restore must not override a concurrent stop. Check intent
+    /// under the same operation lock as start/stop and never write it back.
+    pub(crate) async fn restore_if_desired(self: &Arc<Self>, spec: LaunchSpec) -> Result<()> {
+        let op_lock = self.instance_op_lock(&spec.instance_id);
+        let _guard = op_lock.lock().await;
+        if !crate::runtime::desired::load_desired_running(&self.paths).contains(&spec.instance_id) {
+            return Ok(());
+        }
+        let info = self
+            .start_locked(spec, false, &crate::progress::NullSink)
+            .await?;
+        log::info!("Restored instance {}", info.instance_id);
+        Ok(())
+    }
+
     async fn start_locked(
         self: &Arc<Self>,
         spec: LaunchSpec,

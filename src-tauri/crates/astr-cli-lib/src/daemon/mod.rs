@@ -19,7 +19,7 @@ use crate::ipc::transport::{load_or_create_token, socket_name, to_name};
 use crate::locking::FileLock;
 use crate::paths::Paths;
 use crate::progress::NullSink;
-use crate::runtime::desired::should_restore_instances;
+use crate::runtime::desired::{load_desired_running, should_restore_instances};
 use crate::runtime::preflight::prepare_launch_spec;
 use crate::supervisor::Supervisor;
 
@@ -249,10 +249,8 @@ pub async fn serve_with(ctx: AppContext, options: DaemonServeOptions) -> Result<
 /// Bring back instances recorded in `run/desired-state.json` (bounded
 /// concurrency so multiple instances do not saturate disk/network at login).
 async fn restore_desired_instances(ctx: AppContext, supervisor: Arc<Supervisor>) {
-    // The persisted desired set is the single source of truth; read it here
-    // instead of caching a second copy inside the supervisor.
-    let candidates = crate::runtime::desired::load_desired_running(&ctx.paths);
-    if candidates.is_empty() {
+    let mut pending = load_desired_running(&ctx.paths);
+    if pending.is_empty() {
         return;
     }
     let manifest = match ctx.manifest() {
@@ -262,51 +260,62 @@ async fn restore_desired_instances(ctx: AppContext, supervisor: Arc<Supervisor>)
             return;
         }
     };
-    let ids: Vec<String> = candidates
-        .into_iter()
-        .filter(|id| manifest.instances.contains_key(id))
-        .collect();
-    if ids.is_empty() {
-        return;
-    }
-
-    log::info!("Restoring {} desired instance(s)...", ids.len());
-    let events = &crate::progress::NullSink;
-
-    futures_util::stream::iter(ids)
-        .for_each_concurrent(2, |instance_id| {
-            let ctx = &ctx;
-            let supervisor = &supervisor;
-            async move {
-                let prepared = async {
-                    // Bounded wait: a brief maintenance op may legitimately
-                    // hold the resource while the daemon is coming up; a
-                    // foreground `astr run` or long upgrade times out here and
-                    // the restore is skipped (and logged) instead.
-                    let _lock = FileLock::acquire(
-                        &ctx.paths,
-                        &format!("instance-{instance_id}"),
-                        Duration::from_secs(15),
-                    )?;
-                    FileLock::ensure_core_stopped(&ctx.paths, &instance_id)?;
-                    let mut spec = prepare_launch_spec(ctx, &instance_id, ctx.sink(), true).await?;
-                    crate::runtime::preflight::finalize_runtime_port(&mut spec).await?;
-                    Ok::<_, crate::error::AppError>(spec)
-                }
-                .await;
-
-                match prepared {
-                    Ok(spec) => match supervisor.start(spec, false, events).await {
-                        Ok(_) => log::info!("Restored instance {instance_id}"),
-                        Err(err) => log::warn!("Failed to restore instance {instance_id}: {err}"),
-                    },
-                    Err(err) => {
-                        log::warn!("Failed to prepare instance {instance_id} for restore: {err}");
+    pending.retain(|id| manifest.instances.contains_key(id));
+    drop(manifest);
+    log::info!("Restoring {} desired instance(s)...", pending.len());
+    while !pending.is_empty() && !supervisor.is_shutting_down() {
+        // Only a surviving Core warrants a retry. Waiting for it must not
+        // consume a deployment slot or hold a lock needed by an explicit stop.
+        let mut ready = Vec::new();
+        pending.retain(|id| match FileLock::core_is_held(&ctx.paths, id) {
+            Ok(true) => true,
+            Ok(false) => {
+                ready.push(id.clone());
+                false
+            }
+            Err(err) => {
+                log::warn!("Failed to check Core lock for {id}: {err}");
+                false
+            }
+        });
+        futures_util::stream::iter(ready)
+            .for_each_concurrent(2, |id| {
+                let ctx = &ctx;
+                let supervisor = &supervisor;
+                async move {
+                    if let Err(err) = restore_instance(ctx, supervisor, &id).await {
+                        log::warn!("Failed to restore instance {id}: {err}");
                     }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        if pending.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let desired = load_desired_running(&ctx.paths);
+        let active = supervisor.active_instance_ids();
+        pending.retain(|id| desired.contains(id) && !active.contains(id));
+    }
+}
+
+async fn restore_instance(ctx: &AppContext, supervisor: &Arc<Supervisor>, id: &str) -> Result<()> {
+    let spec = {
+        // Bound the wait for brief maintenance operations as before.
+        let _lock = FileLock::acquire(
+            &ctx.paths,
+            &format!("instance-{id}"),
+            Duration::from_secs(15),
+        )?;
+        if supervisor.is_shutting_down() || !load_desired_running(&ctx.paths).contains(id) {
+            return Ok(());
+        }
+        FileLock::ensure_core_stopped(&ctx.paths, id)?;
+        let mut spec = prepare_launch_spec(ctx, id, ctx.sink(), true).await?;
+        crate::runtime::preflight::finalize_runtime_port(&mut spec).await?;
+        spec
+    };
+    supervisor.restore_if_desired(spec).await
 }
 
 /// Ask a running daemon to shut down and wait until its lifetime file lock is

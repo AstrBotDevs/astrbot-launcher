@@ -101,8 +101,10 @@ async fn spawn_attempt(
 
     proc::configure_spawn(&mut cmd);
     #[cfg(unix)]
-    crate::locking::FileLock::try_acquire(&sup.paths, &format!("core-{}", spec.instance_id))?
-        .inherit(cmd.as_std_mut());
+    let spawn_lock =
+        crate::locking::FileLock::try_acquire(&sup.paths, &format!("core-{}", spec.instance_id))?;
+    #[cfg(unix)]
+    spawn_lock.guard_child(cmd.as_std_mut())?;
 
     // Create the kill-on-close job BEFORE spawning so the child can be
     // assigned the instant it exists — the spawn→assign gap is the only
@@ -116,8 +118,10 @@ async fn spawn_attempt(
         ))
     })?;
 
-    // Close the parent copy of the Unix lock. Core now owns its lifetime.
+    // The child has acquired its own POSIX lock before exec.
     drop(cmd);
+    #[cfg(unix)]
+    drop(spawn_lock);
 
     // Assignment must succeed before this attempt may run; there is no
     // unprotected fallback mode. The tokio child wrapper exposes only the
