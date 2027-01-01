@@ -84,6 +84,7 @@ pub enum Command {
     #[command(subcommand)]
     Version(VersionCommand),
     /// Check for and install updates to the astr CLI binary itself.
+    #[cfg_attr(not(feature = "self-update"), command(hide = true))]
     Update(UpdateArgs),
     /// Install and inspect managed Python, uv, and Node.js runtimes.
     #[command(subcommand)]

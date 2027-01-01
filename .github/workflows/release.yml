@@ -7,14 +7,16 @@ on:
 
 jobs:
   prepare-release:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
+      release_id: ${{ steps.build-release-body.outputs.release_id }}
       release_body: ${{ steps.build-release-body.outputs.release_body }}
     steps:
       - id: build-release-body
-        name: Build bilingual release body
+        name: Prepare shared draft release
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -78,6 +80,7 @@ jobs:
             }
 
             const zhDownloadLines = [
+              `- 独立 astr CLI：macOS / Linux ${link('install.sh')}，Windows ${link('install.ps1')}`,
               `- Windows x64：下载 EXE 安装包 ${link(winX64)}`,
               `- Windows ARM64：下载 EXE 安装包 ${link(winArm64)}`,
               `- Debian / Ubuntu（x64）：下载 DEB 包 ${link(linuxX64Deb)}`,
@@ -91,6 +94,7 @@ jobs:
             ];
 
             const enDownloadLines = [
+              `- Standalone astr CLI: macOS / Linux ${link('install.sh')}, Windows ${link('install.ps1')}`,
               `- Windows x64: use EXE installer ${link(winX64)}`,
               `- Windows ARM64: use EXE installer ${link(winArm64)}`,
               `- Debian / Ubuntu (x64): use DEB package ${link(linuxX64Deb)}`,
@@ -133,8 +137,21 @@ jobs:
             );
             const body = bodyLines.join('\n');
 
-            core.setOutput('release_body', body);
-            core.info(`Prepared release body for ${currentTag}.`);
+            // The GUI and CLI upload disjoint assets to the same draft. On retries,
+            // reuse the draft but never modify an already published version.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            let draft = releases.find(r => r.tag_name === currentTag);
+            if (draft && !draft.draft) throw new Error(`${currentTag} is already published`);
+            if (!draft) {
+              const {data} = await github.rest.repos.createRelease({
+                owner, repo, tag_name: currentTag, name: `App ${currentTag}`, body, draft: true,
+              });
+              draft = data;
+            }
+            core.setOutput('release_id', draft.id);
+            core.setOutput('release_body', draft.body || body);
 
   verify:
     runs-on: ubuntu-latest
@@ -146,8 +163,19 @@ jobs:
         with:
           node-version: lts/*
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check tag, workspace and desktop versions
+        run: python3 -c 'import os; from scripts.cli_release import check_version; check_version(os.environ["GITHUB_REF_NAME"])'
+
+      - name: Install uv for integration tests
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -160,14 +188,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 
-      - name: Run astr-cli-lib unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib --all-features --locked
+      - name: Test standalone CLI and library
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib -p astr-cli --all-features --locked
+
+      - name: Check bundled CLI has no self-update
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli --no-default-features --locked --test cli only_standalone_builds_offer_self_update
 
       - name: Run library end-to-end tests
         run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib-e2e --locked
 
   publish-tauri:
-    needs: [prepare-release, verify]
+    needs: prepare-release
     permissions:
       contents: write
     strategy:
@@ -276,10 +307,8 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'App v__VERSION__'
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
           releaseBody: ${{ needs.prepare-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: false
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
 
@@ -312,9 +341,7 @@ jobs:
 
       - name: Build astr CLI
         working-directory: src-tauri
-        env:
-          ASTR_BUILD_VERSION: ${{ github.ref_name }}
-        run: cargo build --release -p astr-cli --bin astr --locked --target ${{ matrix.target }}
+        run: cargo build --release -p astr-cli --bin astr --features self-update --locked --target ${{ matrix.target }}
 
       - name: Package astr CLI archive
         shell: bash
@@ -340,7 +367,7 @@ jobs:
           if-no-files-found: error
 
   publish-astr-cli:
-    needs: [publish-tauri, build-astr]
+    needs: [prepare-release, build-astr]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -355,8 +382,15 @@ jobs:
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
 
-      - name: Install signing dependencies
-        run: pnpm install --frozen-lockfile
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install signing and verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Download astr CLI archives
         uses: actions/download-artifact@v4
@@ -376,74 +410,15 @@ jobs:
             pnpm tauri signer sign "$f"
           done
 
-      - name: Merge CLI packages into latest.json
+      - name: Verify all six signatures and generate astr.json and pinned installers
+        run: python3 scripts/cli_release.py
+
+      - name: Upload standalone CLI assets to the shared draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
-          REPO_FULL_NAME: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release download "$TAG_NAME" --repo "$REPO_FULL_NAME" --pattern latest.json --dir cli-dist --clobber
-          python3 - <<'PY'
-          import glob
-          import json
-          import os
-          import re
-
-          platform_keys = {
-              "aarch64-apple-darwin": "cli-darwin-aarch64",
-              "x86_64-apple-darwin": "cli-darwin-x86_64",
-              "x86_64-unknown-linux-gnu": "cli-linux-x86_64",
-              "aarch64-unknown-linux-gnu": "cli-linux-aarch64",
-              "x86_64-pc-windows-msvc": "cli-windows-x86_64",
-              "aarch64-pc-windows-msvc": "cli-windows-aarch64",
-          }
-
-          with open("src-tauri/crates/astr-cli-lib/src/ipc/protocol.rs", encoding="utf-8") as f:
-              match = re.search(r"pub const PROTOCOL_VERSION: u32 = (\d+);", f.read())
-          if not match:
-              raise SystemExit("PROTOCOL_VERSION not found in ipc/protocol.rs")
-          protocol_version = int(match.group(1))
-
-          manifest_path = "cli-dist/latest.json"
-          with open(manifest_path, encoding="utf-8") as f:
-              manifest = json.load(f)
-          platforms = manifest.setdefault("platforms", {})
-
-          tag = os.environ["TAG_NAME"]
-          repo = os.environ["REPO_FULL_NAME"]
-          archives = sorted(glob.glob("cli-dist/astr-*.tar.gz"))
-          if not archives:
-              raise SystemExit("No CLI archives found in cli-dist/")
-
-          for archive in archives:
-              target = os.path.basename(archive)[len("astr-"):-len(".tar.gz")]
-              key = platform_keys.get(target)
-              if not key:
-                  raise SystemExit(f"Unexpected CLI target: {target}")
-              with open(archive + ".sig", encoding="utf-8") as sf:
-                  signature = sf.read().strip()
-              asset_name = os.path.basename(archive)
-              platforms[key] = {
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{asset_name}",
-                  "signature": signature,
-                  "protocol_version": protocol_version,
-              }
-
-          with open(manifest_path, "w", encoding="utf-8") as f:
-              json.dump(manifest, f, ensure_ascii=False, indent=2)
-              f.write("\n")
-          print("Merged CLI platforms:", sorted(platforms.keys()))
-          PY
-
-      - name: Upload CLI packages and updated latest.json
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
-          REPO_FULL_NAME: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          gh release upload "$TAG_NAME" --repo "$REPO_FULL_NAME" --clobber \
-            cli-dist/*.tar.gz \
-            cli-dist/*.tar.gz.sig \
-            cli-dist/latest.json
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            cli-dist/*.tar.gz cli-dist/*.tar.gz.sig cli-dist/astr.json \
+            cli-dist/install.sh cli-dist/install.ps1

@@ -1,9 +1,5 @@
-//! Self-update for the standalone `astr` binary using the release `latest.json` manifest.
-//!
-//! Releases built by `.github/workflows/release.yml` attach `cli-*` entries to
-//! `latest.json` alongside the desktop updater bundles. Each `cli-*` entry points
-//! to a minisign-signed `tar.gz` containing a bare `astr` (`astr.exe`) binary at
-//! the archive root.
+//! Self-update for the standalone CLI. The Launcher sidecar is built without this module.
+//! Each release has its own astr.json pointing to signed, version-pinned archives.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,10 +15,9 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
-use crate::daemon::launcher::DaemonLauncher;
 use crate::error::{AppError, ErrorKind, Result};
-use crate::ipc::DaemonClient;
 use crate::ipc::protocol::PROTOCOL_VERSION;
+use crate::locking::FileLock;
 use crate::network::index_url::wrap_with_proxy;
 use crate::network::net::{
     ensure_success_status, fetch_json, format_reqwest_error, send_get_download,
@@ -32,7 +27,7 @@ use crate::paths::Paths;
 use crate::progress::{EventSink, ProgressEvent};
 
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://github.com/AstrBotDevs/astrbot-launcher/releases/latest/download/latest.json";
+    "https://github.com/AstrBotDevs/astrbot-launcher/releases/latest/download/astr.json";
 
 /// Inner base64 line of the minisign public key configured in `tauri.conf.json`.
 pub const DEFAULT_UPDATE_PUBKEY: &str = "RWTPGK9bSRxNXFw+hHW3/cM1xJ0CWsv60nJt6ohnD5KM+AVejjRnmksu";
@@ -44,8 +39,7 @@ const MAX_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 pub struct CliReleaseAsset {
     pub url: String,
     pub signature: String,
-    #[serde(default)]
-    pub protocol_version: Option<u32>,
+    pub protocol_version: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -61,10 +55,8 @@ pub struct SelfUpdateOptions {
     pub target_exe: PathBuf,
     pub manifest_url: Option<String>,
     pub pubkey_base64: String,
-    /// Explicit `--version` pin: allow installing a version older than or equal
-    /// to the current one (rollback / reinstall).
-    pub allow_downgrade: bool,
-    pub force: bool,
+    /// Only an explicit version pin allows a downgrade.
+    pub requested_version: Option<String>,
 }
 
 impl SelfUpdateOptions {
@@ -74,8 +66,7 @@ impl SelfUpdateOptions {
             target_exe,
             manifest_url: None,
             pubkey_base64: DEFAULT_UPDATE_PUBKEY.to_string(),
-            allow_downgrade: false,
-            force: false,
+            requested_version: None,
         }
     }
 }
@@ -121,23 +112,16 @@ pub fn cli_platform_key() -> Result<&'static str> {
 
 pub fn manifest_url_for_version(version: &str) -> String {
     let tag = version.trim().trim_start_matches('v');
-    format!("https://github.com/AstrBotDevs/astrbot-launcher/releases/download/v{tag}/latest.json")
+    format!("https://github.com/AstrBotDevs/astrbot-launcher/releases/download/v{tag}/astr.json")
 }
 
 fn normalize_version(version: &str) -> &str {
     version.trim().trim_start_matches('v')
 }
 
-fn compare_semver(a: &str, b: &str) -> i32 {
-    let ord = match (semver::Version::parse(a), semver::Version::parse(b)) {
-        (Ok(va), Ok(vb)) => va.cmp(&vb),
-        _ => a.cmp(b),
-    };
-    match ord {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+fn parse_version(raw: &str) -> Result<semver::Version> {
+    semver::Version::parse(normalize_version(raw))
+        .map_err(|e| AppError::other(format!("Invalid CLI version {raw:?}: {e}")))
 }
 
 fn is_inside_app_bundle(path: &Path) -> bool {
@@ -180,23 +164,35 @@ pub async fn plan_self_update(
     config: &AppConfig,
     options: &SelfUpdateOptions,
 ) -> Result<SelfUpdatePlan> {
-    if is_inside_app_bundle(&options.target_exe) && !options.force {
+    if is_inside_app_bundle(&options.target_exe) {
         return Err(AppError::other(format!(
-            "{} is inside an application bundle and is managed by the desktop app; update AstrBot Launcher instead (or pass --force)",
+            "{} is inside an application bundle and is managed by the desktop app; update AstrBot Launcher instead",
             options.target_exe.display()
         )));
     }
 
+    let requested = options
+        .requested_version
+        .as_deref()
+        .map(parse_version)
+        .transpose()?;
     let raw_url = options
         .manifest_url
-        .clone()
-        .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string());
-    let manifest = fetch_manifest(client, config, &raw_url).await?;
-
-    let current_version = normalize_version(&options.current_version).to_string();
-    let latest_version = normalize_version(&manifest.version).to_string();
-    let cmp = compare_semver(&latest_version, &current_version);
-    let update_available = cmp > 0 || (options.allow_downgrade && cmp != 0);
+        .as_deref()
+        .unwrap_or(DEFAULT_MANIFEST_URL);
+    let manifest = fetch_manifest(client, config, raw_url).await?;
+    let current = parse_version(&options.current_version)?;
+    let latest = parse_version(&manifest.version)?;
+    if let Some(pin) = &requested
+        && pin != &latest
+    {
+        return Err(AppError::other(format!(
+            "Requested astr {pin}, but the manifest describes {latest}"
+        )));
+    }
+    let update_available = latest > current || (requested.is_some() && latest != current);
+    let current_version = current.to_string();
+    let latest_version = latest.to_string();
 
     if !update_available {
         return Ok(SelfUpdatePlan {
@@ -216,14 +212,12 @@ pub async fn plan_self_update(
         ))
     })?;
 
-    if !options.force
-        && let Some(remote_protocol) = asset.protocol_version
-        && remote_protocol != PROTOCOL_VERSION
-    {
+    let remote_protocol = asset.protocol_version;
+    if remote_protocol != PROTOCOL_VERSION {
         return Err(AppError::new(
             ErrorKind::ProtocolMismatch,
             format!(
-                "Release {} uses daemon IPC protocol {remote_protocol}, but this build expects {PROTOCOL_VERSION}. Update the desktop launcher too, or pass --force.",
+                "Release {} uses daemon IPC protocol {remote_protocol}, but this build expects {PROTOCOL_VERSION}. Upgrade the CLI and any Launcher sharing this data directory together using the release packages.",
                 manifest.version
             ),
         ));
@@ -273,21 +267,11 @@ pub async fn apply_self_update(
 
     emit_step(sink, "verify", "Extracting and checking update package...");
     let binary_bytes = extract_astr_binary(&archive_bytes, expected_binary_name())?;
-    let staged_path = stage_binary(&plan.target_exe, &binary_bytes).await?;
-
-    // Everything above runs before touching running services.
-    let hold = crate::daemon::prepare_update(paths).await?;
-    let was_running = hold.was_running;
-    result.daemon_was_running = was_running;
-
-    // Whatever happens from here, never leave a stale `Restarting` marker behind.
-    struct TransitionGuard<'a>(&'a Paths);
-    impl Drop for TransitionGuard<'_> {
-        fn drop(&mut self) {
-            crate::daemon::transition::end(self.0);
-        }
-    }
-    let transition_guard = TransitionGuard(paths);
+    // The daemon may belong to the GUI or another CLI. Never stop it or change
+    // its transition marker just to replace our own executable.
+    let _update = FileLock::try_acquire(paths, "cli-update")?;
+    result.daemon_was_running = FileLock::is_held(paths, "daemon")?;
+    let staged_path = stage_binary(&plan.target_exe, &binary_bytes, &plan.latest_version).await?;
 
     emit_step(
         sink,
@@ -298,34 +282,14 @@ pub async fn apply_self_update(
         Ok(stale) => stale,
         Err(e) => {
             let _ = fs::remove_file(&staged_path);
-            drop(hold);
-            if was_running {
-                let _ = restart_daemon(paths, &plan.target_exe).await;
-            }
-            drop(transition_guard);
             return Err(e);
         }
     };
 
-    drop(hold);
     let _ = fs::remove_file(&stale_backup);
     cleanup_stale_binaries(&plan.target_exe);
     result.updated = true;
     result.current_version = plan.latest_version.clone();
-
-    if was_running {
-        emit_step(sink, "restart", "Restarting daemon...");
-        restart_daemon(paths, &plan.target_exe).await.map_err(|e| {
-            AppError::new(
-                e.kind(),
-                format!(
-                    "Updated astr to {} on disk, but restarting the daemon failed: {e}",
-                    plan.latest_version
-                ),
-            )
-        })?;
-        result.daemon_restarted = true;
-    }
 
     Ok(result)
 }
@@ -340,12 +304,6 @@ fn emit_step(sink: &dyn EventSink, step: &str, message: impl Into<String>) {
         downloaded: None,
         total: None,
     });
-}
-
-async fn restart_daemon(paths: &Paths, target_exe: &Path) -> Result<()> {
-    let launcher = DaemonLauncher::new(target_exe)?;
-    DaemonClient::ensure_running_with(paths, &launcher).await?;
-    Ok(())
 }
 
 async fn download_and_verify_archive(
@@ -445,7 +403,7 @@ pub fn extract_astr_binary(archive_bytes: &[u8], expected_name: &str) -> Result<
     )))
 }
 
-async fn stage_binary(target_exe: &Path, bytes: &[u8]) -> Result<PathBuf> {
+async fn stage_binary(target_exe: &Path, bytes: &[u8], version: &str) -> Result<PathBuf> {
     let dir = target_exe.parent().ok_or_else(|| {
         AppError::io(format!(
             "Target binary has no parent directory: {}",
@@ -463,7 +421,7 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8]) -> Result<PathBuf> {
     ));
 
     let write_result = (|| -> std::io::Result<()> {
-        let mut file = fs::File::create(&staged)?;
+        let mut file = fs::File::create_new(&staged)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         #[cfg(unix)]
@@ -490,16 +448,17 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8]) -> Result<PathBuf> {
         tokio::process::Command::new(&staged)
             .arg("--version")
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status(),
+            .kill_on_drop(true)
+            .output(),
     )
     .await;
-    let ok = matches!(check, Ok(Ok(status)) if status.success());
+    let ok = matches!(check, Ok(Ok(output)) if output.status.success()
+        && String::from_utf8_lossy(&output.stdout).split_whitespace().next_back() == Some(version));
     if !ok {
         let _ = fs::remove_file(&staged);
         return Err(AppError::process(format!(
-            "Staged update binary failed its --version check: {}",
+            "Staged update binary failed its --version check (expected {version}): {}",
             staged.display()
         )));
     }
@@ -511,7 +470,7 @@ async fn stage_binary(target_exe: &Path, bytes: &[u8]) -> Result<PathBuf> {
 ///
 /// On Windows a running executable cannot be deleted or overwritten, but it can
 /// be renamed on the same volume. Callers must place `staged` on the same volume
-/// as `target_exe` and stop the daemon holding it first where possible.
+/// as `target_exe`. Leave any running daemon on its existing image.
 fn replace_binary(target_exe: &Path, staged: &Path) -> Result<PathBuf> {
     let dir = target_exe
         .parent()
@@ -528,7 +487,7 @@ fn replace_binary(target_exe: &Path, staged: &Path) -> Result<PathBuf> {
     if had_existing {
         fs::rename(target_exe, &stale_path).map_err(|e| {
             AppError::process_locking(format!(
-                "Failed to move existing binary {} aside: {e}",
+                "Cannot replace {}: {e}. If locked, stop the daemon manually when convenient and retry.",
                 target_exe.display()
             ))
         })?;
@@ -557,7 +516,12 @@ fn cleanup_stale_binaries(target_exe: &Path) {
     let prefix = format!("{file_name}.stale-");
     if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .is_some_and(|id| id.len() == 32 && uuid::Uuid::parse_str(id).is_ok())
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -624,21 +588,17 @@ mod tests {
         assert!(platform_key_for("freebsd", "x86_64").is_err());
         assert_eq!(
             manifest_url_for_version("v0.4.0"),
-            "https://github.com/AstrBotDevs/astrbot-launcher/releases/download/v0.4.0/latest.json"
+            "https://github.com/AstrBotDevs/astrbot-launcher/releases/download/v0.4.0/astr.json"
         );
     }
 
     #[test]
-    fn manifest_ignores_gui_platforms() {
+    fn manifest_requires_protocol_version() {
         let json = serde_json::json!({
             "version": "9.9.9",
             "notes": "notes",
             "pub_date": "2026-01-01T00:00:00Z",
             "platforms": {
-                "darwin-aarch64": {
-                    "url": "https://example.com/gui.app.tar.gz",
-                    "signature": "sig"
-                },
                 "cli-darwin-aarch64": {
                     "url": "https://example.com/astr-aarch64-apple-darwin.tar.gz",
                     "signature": "cli-sig",
@@ -646,14 +606,21 @@ mod tests {
                 }
             }
         });
-        let manifest: CliReleaseManifest = serde_json::from_value(json).expect("parse manifest");
+        let manifest: CliReleaseManifest =
+            serde_json::from_value(json.clone()).expect("parse manifest");
         assert_eq!(manifest.version, "9.9.9");
-        assert_eq!(manifest.platforms.len(), 2);
+        assert_eq!(manifest.platforms.len(), 1);
         let asset = manifest
             .platforms
             .get("cli-darwin-aarch64")
             .expect("cli asset");
-        assert_eq!(asset.protocol_version, Some(1));
+        assert_eq!(asset.protocol_version, 1);
+        let mut missing = json;
+        missing["platforms"]["cli-darwin-aarch64"]
+            .as_object_mut()
+            .expect("platform")
+            .remove("protocol_version");
+        assert!(serde_json::from_value::<CliReleaseManifest>(missing).is_err());
     }
 
     #[test]
@@ -703,8 +670,13 @@ mod tests {
             .expect_err("missing staged fails and restores original");
         assert_eq!(fs::read(&target).expect("original restored"), b"new-binary");
 
+        let unrelated = dir
+            .path()
+            .join(format!("{}.stale-manual", expected_binary_name()));
+        fs::write(&unrelated, b"manual backup").expect("write unrelated file");
         cleanup_stale_binaries(&target);
         assert!(!stale.exists());
+        assert!(unrelated.exists());
         assert_eq!(fs::read(&target).expect("target intact"), b"new-binary");
 
         assert!(is_inside_app_bundle(Path::new(
@@ -796,10 +768,10 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn plan_rejects_protocol_mismatch_unless_forced() {
+    async fn plan_rejects_protocol_mismatch_even_for_pinned_versions() {
         let (base, server) = spawn_fixture_server(|base| {
             vec![(
-                "/latest.json",
+                "/astr.json",
                 "application/json".to_string(),
                 build_manifest(base, PROTOCOL_VERSION + 100, UNIX_SIG_B64),
             )]
@@ -811,17 +783,17 @@ mod tests {
         let client = crate::network::build_http_client_from_config(&config).expect("client");
 
         let mut options = SelfUpdateOptions::new("1.0.0", dir.path().join("astr"));
-        options.manifest_url = Some(format!("{base}/latest.json"));
+        options.manifest_url = Some(format!("{base}/astr.json"));
         let err = plan_self_update(&client, &config, &options)
             .await
             .expect_err("protocol mismatch rejected");
         assert_eq!(err.kind(), ErrorKind::ProtocolMismatch);
 
-        options.force = true;
-        let plan = plan_self_update(&client, &config, &options)
+        options.requested_version = Some("v9.9.9".to_string());
+        let err = plan_self_update(&client, &config, &options)
             .await
-            .expect("force bypasses protocol guard");
-        assert!(plan.update_available);
+            .expect_err("pinned mismatch rejected");
+        assert_eq!(err.kind(), ErrorKind::ProtocolMismatch);
         server.abort();
     }
 
@@ -832,7 +804,7 @@ mod tests {
         let (base, server) = spawn_fixture_server(|base| {
             let manifest = build_manifest(base, PROTOCOL_VERSION, UNIX_SIG_B64);
             vec![
-                ("/latest.json", "application/json".to_string(), manifest),
+                ("/astr.json", "application/json".to_string(), manifest),
                 ("/pkg.tar.gz", "application/gzip".to_string(), archive),
             ]
         })
@@ -851,7 +823,7 @@ mod tests {
         }
 
         let mut options = SelfUpdateOptions::new("1.0.0", target.clone());
-        options.manifest_url = Some(format!("{base}/latest.json"));
+        options.manifest_url = Some(format!("{base}/astr.json"));
         options.pubkey_base64 = DEFAULT_UPDATE_PUBKEY.to_string();
 
         // Wrong pubkey fails verification before touching target binary.
@@ -875,6 +847,12 @@ mod tests {
             b"#!/bin/sh\necho old\n"
         );
 
+        // Simulate an active daemon. A self-update must not try to acquire
+        // its lock, shut it down, or disturb another client's transition.
+        let _daemon = FileLock::try_acquire(&paths, "daemon").expect("daemon lock");
+        use crate::daemon::transition::{self, DaemonTransition};
+        transition::begin(&paths, DaemonTransition::Stopping);
+
         // Correct key succeeds and swaps executable binary.
         options.pubkey_base64 = TEST_PUBKEY.to_string();
         let plan = plan_self_update(&client, &config, &options)
@@ -892,13 +870,17 @@ mod tests {
         .expect("apply update");
         assert!(result.updated);
         assert_eq!(result.current_version, "9.9.9");
-        assert!(!result.daemon_was_running);
+        assert!(result.daemon_was_running);
         assert!(!result.daemon_restarted);
         assert_eq!(
             fs::read(&target).expect("read updated"),
             b"#!/bin/sh\necho fake astr 9.9.9\n"
         );
-        assert_eq!(crate::daemon::transition::current(&paths), None);
+        assert_eq!(
+            transition::current(&paths),
+            Some(DaemonTransition::Stopping)
+        );
+        assert!(FileLock::is_held(&paths, "daemon").expect("still running"));
 
         // Re-checking at the new version reports already latest.
         options.current_version = "9.9.9".to_string();
@@ -917,6 +899,28 @@ mod tests {
         .await
         .expect("noop apply");
         assert!(!noop.updated);
+
+        options.current_version = "10.0.0".into();
+        assert!(
+            !plan_self_update(&client, &config, &options)
+                .await
+                .expect("no automatic downgrade")
+                .update_available
+        );
+        options.requested_version = Some("v9.9.9".into());
+        assert!(
+            plan_self_update(&client, &config, &options)
+                .await
+                .expect("explicit downgrade")
+                .update_available
+        );
+        options.requested_version = Some("9.9.8".into());
+        assert!(plan_self_update(&client, &config, &options).await.is_err());
+        assert!(
+            stage_binary(&target, b"#!/bin/sh\necho astr 1.0.0\n", "9.9.9")
+                .await
+                .is_err()
+        );
 
         server.abort();
     }

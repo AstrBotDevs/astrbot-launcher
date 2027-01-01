@@ -9,6 +9,11 @@ license = "MIT"
 name = "astr"
 path = "src/main.rs"
 
+[features]
+default = []
+# Only the standalone release owns its executable. The Tauri sidecar never opts in.
+self-update = ["astr-cli-lib/self-update"]
+
 [dependencies]
 # The CLI participates in the shared init boundary: it must run the legacy
 # import before writing any default config/manifest, exactly like the GUI.
