@@ -264,19 +264,17 @@ Files: {}",
         )?;
     } else if !ctx.quiet {
         println!(
-            "Created {} in {}\nFrom that directory, run:\n  astr dev plugin check\n  astr dev plugin run\n  astr dev plugin pack --dry-run",
+            "🎉 Congratulations! You created {} in {}\n\nFrom that directory, run:\n  astr dev plugin check\n  astr dev plugin run",
             project.name,
             project.directory.display()
         );
         match preset {
-            Preset::Command => println!(
-                "After Core registration, send /{} in WebChat.",
-                project.slug.replace('-', "_")
-            ),
+            Preset::Command => {}
             Preset::Tool => println!("Ask the agent to roll two six-sided dice with roll_dice."),
             Preset::Hook => println!("Start a model conversation to trigger the LLM request hook."),
             Preset::Minimal => println!("Add your first handler in main.py."),
         }
+        println!("\n插件开发教程请参见 http://docs.astrbot.app/dev/sdk/plugin-new.html");
     }
     Ok(0)
 }
