@@ -274,7 +274,9 @@ Files: {}",
             Preset::Hook => println!("Start a model conversation to trigger the LLM request hook."),
             Preset::Minimal => println!("Add your first handler in main.py."),
         }
-        println!("\n插件开发教程请参见 http://docs.astrbot.app/dev/sdk/plugin-new.html");
+        println!(
+            "\nFor the plugin development tutorial, see http://docs.astrbot.app/dev/sdk/plugin-new.html"
+        );
     }
     Ok(0)
 }
