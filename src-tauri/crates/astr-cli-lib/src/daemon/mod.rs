@@ -288,6 +288,7 @@ async fn restore_desired_instances(ctx: AppContext, supervisor: Arc<Supervisor>)
                         &format!("instance-{instance_id}"),
                         Duration::from_secs(15),
                     )?;
+                    FileLock::ensure_core_stopped(&ctx.paths, &instance_id)?;
                     let mut spec = prepare_launch_spec(ctx, &instance_id, ctx.sink(), true).await?;
                     crate::runtime::preflight::finalize_runtime_port(&mut spec).await?;
                     Ok::<_, crate::error::AppError>(spec)

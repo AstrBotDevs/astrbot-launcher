@@ -20,6 +20,8 @@ use super::run::{RunId, RunIdAllocator};
 use super::transition::{LifecycleEvent, SlotKind, transition};
 
 pub(super) struct RunningProcess {
+    /// Absent after rediscovering a replacement process by port.
+    pub(super) child: Option<super::child::DirectChild>,
     pub(super) pid: u32,
     pub(super) executable_path: PathBuf,
     pub(super) allowed_executables: Vec<PathBuf>,

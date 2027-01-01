@@ -133,6 +133,13 @@ pub struct ShutdownOptions<'a> {
     pub helper_exe: Option<&'a Path>,
 }
 
+/// Only for the owner of a direct, unreaped child in its own process group.
+/// Rediscovered PIDs must go through the executable identity checks instead.
+#[cfg(unix)]
+pub(crate) fn signal_child_group(pid: u32, force: bool) -> Result<()> {
+    libc_api::signal_checked(pid, if force { libc::SIGKILL } else { libc::SIGINT })
+}
+
 /// Send a graceful shutdown signal to a verified process.
 #[cfg(unix)]
 fn graceful_signal_unix(pid: u32) -> Result<()> {

@@ -99,6 +99,37 @@ impl FileLock {
         })
     }
 
+    /// Separate from the operation lock: a healthy daemon must still be
+    /// able to stop or restart the Core while it holds this lock.
+    pub(crate) fn core_is_held(paths: &Paths, id: &str) -> Result<bool> {
+        Self::is_held(paths, &format!("core-{id}"))
+    }
+
+    pub(crate) fn ensure_core_stopped(paths: &Paths, id: &str) -> Result<()> {
+        if Self::core_is_held(paths, id)? {
+            return Err(AppError::instance_running(id));
+        }
+        Ok(())
+    }
+
+    /// Unix flock locks follow the open file description across fork/exec.
+    /// Move the guard into the command so it stays valid through spawn. Only
+    /// the selected child inherits it, even when launches run concurrently.
+    #[cfg(unix)]
+    pub(crate) fn inherit(self, cmd: &mut std::process::Command) {
+        use std::os::unix::{io::AsRawFd, process::CommandExt};
+        // SAFETY: in the forked child, only call async-signal-safe fcntl
+        // and capture errno. Never clear CLOEXEC in the parent.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(self._file.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     /// Non-blocking probe: is the resource currently held?
     ///
     /// A missing lock file means "free"; I/O errors are propagated so callers

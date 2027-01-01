@@ -29,9 +29,9 @@ pub fn render_error(format: OutputFormat, err: &AppError) {
 fn recovery_hint(err: &AppError) -> Option<&'static str> {
     match err.kind() {
         ErrorKind::InstanceNotFound => Some("run `astr instance list` or `astr instance create`"),
-        ErrorKind::InstanceRunning => {
-            Some("run `astr instance stop` before modifying the instance")
-        }
+        ErrorKind::InstanceRunning => Some(
+            "use `astr instance stop` for a managed instance. If the daemon crashed, check for a surviving Core process before retrying",
+        ),
         ErrorKind::InstanceBusy => Some(
             "wait for the current operation to finish, or stop the foreground run with Ctrl+C in its own terminal",
         ),

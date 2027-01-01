@@ -11,6 +11,7 @@ pub mod monitor;
 pub mod run;
 pub mod transition;
 
+mod child;
 mod launch;
 mod lifecycle;
 mod state;
