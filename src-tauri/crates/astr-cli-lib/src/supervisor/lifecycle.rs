@@ -208,6 +208,7 @@ impl Supervisor {
             .ok_or_else(|| AppError::instance_not_running(id))?;
         let target = StopTarget {
             child: p.child.clone(),
+            dashboard_enabled: entry.dashboard_enabled,
             port: entry.port,
             pid: p.pid,
             executable_path: p.executable_path.clone(),
@@ -290,6 +291,7 @@ impl Supervisor {
 /// Signal parameters copied before releasing the state mutex.
 struct StopTarget {
     child: Option<super::child::DirectChild>,
+    dashboard_enabled: bool,
     port: u16,
     pid: u32,
     executable_path: PathBuf,
@@ -299,7 +301,27 @@ struct StopTarget {
 }
 
 impl StopTarget {
-    async fn stop(&self, id: &str, data_root: &Path, force: bool) -> Result<()> {
+    async fn stop(self, id: &str, data_root: &Path, force: bool) -> Result<()> {
+        self.stop_process(id, data_root, force).await?;
+        // A self-restart can hand off the port before the next monitor tick.
+        // Keep the slot live for rediscovery instead of reporting Stopped or
+        // signalling another process based on its port alone.
+        if self.dashboard_enabled && self.port != 0 {
+            let replacement = tokio::task::spawn_blocking(move || {
+                super::monitor::replacement_pid(self.port, self.pid, &self.allowed_executables)
+            })
+            .await
+            .map_err(|e| AppError::process(format!("Cannot check Core listener: {e}")))?;
+            if let Some(pid) = replacement {
+                return Err(AppError::process(format!(
+                    "Instance '{id}' restarted with PID {pid} during stop. Retry after rediscovery."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_process(&self, id: &str, data_root: &Path, force: bool) -> Result<()> {
         if self.child.as_ref().is_some_and(|child| child.exited()) {
             return Ok(());
         }
@@ -369,5 +391,40 @@ impl StopTarget {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::supervisor::child::DirectChild;
+
+    #[tokio::test]
+    async fn exited_child_with_a_verified_replacement_cannot_report_stopped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let exe =
+            proc::resolve_process_executable_path(std::process::id()).expect("test executable");
+        let child = tokio::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().expect("pid");
+        let child = DirectChild::track(child);
+        child.wait().await.expect("direct child exit");
+        let target = StopTarget {
+            child: Some(child),
+            dashboard_enabled: true,
+            port: listener.local_addr().expect("address").port(),
+            pid,
+            executable_path: PathBuf::from("/usr/bin/true"),
+            allowed_executables: vec![exe],
+            shutdown_timeout_secs: 1,
+            ctrlc_helper_exe: None,
+        };
+        let error = target
+            .stop("bot", Path::new("."), false)
+            .await
+            .expect_err("replacement");
+        assert!(error.to_string().contains(&std::process::id().to_string()));
     }
 }

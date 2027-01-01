@@ -68,6 +68,10 @@ impl DirectChild {
         *self.exit.borrow()
     }
 
+    pub(super) fn lost_waiter(&self) -> bool {
+        self.exit.has_changed().is_err() && !self.exited()
+    }
+
     pub(super) async fn wait(&self) -> Result<()> {
         self.exit
             .clone()
@@ -102,6 +106,7 @@ mod tests {
         let child = DirectChild { exit, signals };
         drop(tx);
         assert!(!child.exited());
+        assert!(child.lost_waiter());
         assert!(child.wait().await.is_err());
         assert!(child.kill_and_wait(Duration::from_secs(1)).await.is_err());
     }

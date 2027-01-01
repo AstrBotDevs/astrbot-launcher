@@ -9,10 +9,8 @@ pub enum InstanceState {
     Starting,
     Running,
     Stopping,
-    /// The daemon is the designated runtime but could not be queried (hung,
-    /// defunct socket, protocol mismatch), so the true state is unknown.
-    /// Never produced by the supervisor itself — only by merged client-side
-    /// status. Callers must treat this as "possibly running": destructive
+    /// The daemon is unreachable or cannot confirm its child's state.
+    /// Callers must treat this as "possibly running": destructive
     /// flows (delete/restore/clear) must refuse to proceed.
     Unknown,
 }

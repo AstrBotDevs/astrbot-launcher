@@ -83,16 +83,49 @@ fn daemon_crash_does_not_release_a_live_core_for_maintenance() {
     env.run_ok(&["instance", "remove", "orphan", "--yes"]);
 }
 
+fn start_script(env: &TestEnv, script: &str) -> TestProcess {
+    let dir = env.data_dir.join("instances/default/core");
+    std::fs::create_dir_all(dir.join("data/dist/assets")).expect("mock dashboard directory");
+    std::fs::write(dir.join("data/dist/assets/version"), TEST_VERSION)
+        .expect("mock dashboard version");
+    std::fs::write(dir.join("main.py"), script).expect("mock Core script");
+    env.run_ok(&["instance", "start"]);
+    TestProcess::capture(&env.instance_row("default")["pid"])
+}
+
 #[test]
 fn stop_waits_for_the_actual_python_child_to_exit() {
     let env = TestEnv::new();
-    env.run_ok(&["instance", "start"]);
-    let core = TestProcess::capture(&env.instance_row("default")["pid"]);
-    env.run_ok(&["instance", "stop"]);
-    assert!(
-        !TestEnv::pid_alive(core.pid),
-        "stop returned while Core was still alive"
+    let core = start_script(
+        &env,
+        r#"import signal, time
+from pathlib import Path
+signal.signal(signal.SIGINT, lambda *_: Path("interrupted").touch())
+print("AstrBot started.", flush=True)
+while not Path("release").exists():
+    time.sleep(0.02)
+Path("clean_exit").touch()
+"#,
     );
+    let dir = env.data_dir.join("instances/default/core");
+    std::thread::scope(|scope| {
+        let stop = scope.spawn(|| env.run_ok(&["instance", "stop"]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join("interrupted").exists() {
+            assert!(
+                Instant::now() < deadline && !stop.is_finished(),
+                "SIGINT not received"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Core has acknowledged SIGINT but cannot exit until released.
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!stop.is_finished(), "stop returned before child exit");
+        std::fs::write(dir.join("release"), "").expect("release child");
+        stop.join().expect("stop command");
+    });
+    assert!(dir.join("clean_exit").exists(), "child was force killed");
+    assert!(!TestEnv::pid_alive(core.pid));
 }
 
 #[test]
@@ -100,20 +133,13 @@ fn monitor_and_force_stop_follow_a_child_across_exec() {
     let env = TestEnv::new();
     // Reproduce an executable change on every Unix host, independent of
     // whether its Python distribution uses an exec-based launcher.
-    let dir = env.data_dir.join("instances/default/core");
-    std::fs::create_dir_all(dir.join("data/dist/assets")).expect("mock dashboard directory");
-    std::fs::write(dir.join("data/dist/assets/version"), TEST_VERSION)
-        .expect("mock dashboard version");
-    std::fs::write(
-        dir.join("main.py"),
+    let core = start_script(
+        &env,
         r#"import os
 print("AstrBot started.", flush=True)
 os.execl("/bin/sleep", "sleep", "60")
 "#,
-    )
-    .expect("exec fixture");
-    env.run_ok(&["instance", "start"]);
-    let core = TestProcess::capture(&env.instance_row("default")["pid"]);
+    );
     std::thread::sleep(astr_cli_lib::supervisor::MONITOR_INTERVAL + Duration::from_millis(250));
     assert_eq!(env.instance_row("default")["pid"], core.pid);
     env.run_ok(&["instance", "stop", "--force"]);

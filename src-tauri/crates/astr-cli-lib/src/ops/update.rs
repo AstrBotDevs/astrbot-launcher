@@ -126,6 +126,11 @@ pub async fn update_instance_flow(
     } else {
         RuntimeInstanceInfo::stopped(instance_id)
     };
+    if daemon_state.state == InstanceState::Unknown {
+        return Err(AppError::daemon_unavailable(
+            "Cannot confirm Core state before update",
+        ));
+    }
     let was_active = matches!(
         daemon_state.state,
         InstanceState::Running | InstanceState::Starting | InstanceState::Stopping

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::error::{AppError, Result};
-use crate::instance::types::RuntimeInstanceInfo;
+use crate::instance::types::{InstanceState, RuntimeInstanceInfo};
 use crate::ipc::protocol::SignalTarget;
 use crate::paths::Paths;
 use crate::proc;
@@ -187,9 +187,14 @@ impl Supervisor {
             return RuntimeInstanceInfo::stopped(instance_id);
         };
         let pid = entry.process.as_ref().map(|p| p.pid);
+        let child = entry.process.as_ref().and_then(|p| p.child.as_ref());
         RuntimeInstanceInfo {
             instance_id: instance_id.to_string(),
-            state: entry.kind.as_state(),
+            state: if child.is_some_and(|child| child.lost_waiter()) {
+                InstanceState::Unknown
+            } else {
+                entry.kind.as_state()
+            },
             pid,
             run_id: Some(entry.run_id.get()),
             port: entry.port,
