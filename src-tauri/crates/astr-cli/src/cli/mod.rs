@@ -26,6 +26,9 @@ use self::commands::runtime::RunArgs;
 use self::commands::version::{VersionCommand, version_cmd};
 use self::context::{CliContext, OutputFormat};
 
+pub const HELP_LINKS: &str = "Documentation: https://docs.astrbot.app/en/use/astr-cli.html\n\
+                              GitHub: https://github.com/AstrBotDevs/AstrBot";
+
 #[derive(Debug, Parser)]
 #[command(
     name = "astr",
@@ -37,7 +40,8 @@ use self::context::{CliContext, OutputFormat};
                   Background management lives under `astr instance` (start/stop/restart/logs/...), \
                   supervised by a lightweight daemon that only manages its own processes. \
                   `astr run` executes Core in the foreground without a daemon and registers \
-                  nothing globally."
+                  nothing globally.",
+    after_help = HELP_LINKS
 )]
 pub struct Cli {
     /// Data directory (config, versions, instances, backups, logs).

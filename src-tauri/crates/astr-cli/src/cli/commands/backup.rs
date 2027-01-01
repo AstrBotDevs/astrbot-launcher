@@ -8,7 +8,7 @@ use astr_cli_lib::ops::{create_backup_flow, restore_backup_flow};
 use astr_cli_lib::paths::DEFAULT_INSTANCE_ID;
 
 use super::super::context::CliContext;
-use super::super::output::{emit_ok, emit_result};
+use super::super::output::{emit_ok, emit_result, is_json};
 
 #[derive(Debug, Subcommand)]
 #[command(disable_help_subcommand = true)]
@@ -40,7 +40,15 @@ pub async fn backup_cmd(ctx: &CliContext, cmd: BackupCommand) -> Result<i32> {
     match cmd {
         BackupCommand::Create { id } => {
             let path = create_backup_flow(ctx, &id, false).await?;
-            emit_ok(ctx, "backup_create", serde_json::json!({ "path": path }))?;
+            if is_json(ctx) {
+                emit_ok(
+                    ctx,
+                    "backup_create",
+                    serde_json::json!({ "instance_id": id, "path": path }),
+                )?;
+            } else if !ctx.quiet {
+                println!("Created backup for instance '{id}'.\nSaved to {path}");
+            }
         }
         BackupCommand::List => {
             let backups = list_backups(&ctx.paths)?;
