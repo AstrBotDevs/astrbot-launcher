@@ -12,6 +12,21 @@ AstrBot Launcher是一款用于图形化管理AstrBot的桌面应用程序，提
 - 运行时隔离：实例独立运行，杜绝环境冲突
 - 桌面友好集成：托盘驻留、开机自启即装即用
 
+## 用 Astr CLI 开发插件
+
+使用 `astr dev plugin` 创建 Python SDK 插件，连接 AstrBot 实例，执行静态检查并生成 ZIP 安装包。
+
+```sh
+astr dev plugin init nailong --author soulter --preset command --yes
+cd astrbot-plugin-nailong
+astr dev plugin check
+astr dev plugin run
+```
+
+在交互终端里可省略 `--yes` 和预设参数，按提示完成初始化。`run` 默认在 `ws://127.0.0.1:6196` 启动插件的 WebSocket 服务器。打开本机 AstrBot 的「安装插件 → 远程插件」，填入终端显示的地址并确认权限。也可以用 `astr dev plugin run --instance <id>` 联动 Launcher 管理的实例。按 Ctrl+C 停止 Runner 后，可执行 `astr dev plugin pack` 生成安装包。
+
+详见 [插件开发指南](docs/plugin-development.md)，包括预设、实例登记、WebSocket 连接和自动化用法。
+
 ## 平台支持级别
 
 | 操作系统 | 支持级别 | 说明 |

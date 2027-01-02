@@ -21,6 +21,7 @@ use self::commands::backup::{BackupCommand, backup_cmd};
 use self::commands::component::{ComponentCommand, component_cmd};
 use self::commands::config::{ConfigCommand, config_cmd};
 use self::commands::daemon::{DaemonCommand, daemon_cmd};
+use self::commands::dev::{DevCommand, dev_cmd};
 use self::commands::instance::{InstanceCommand, instance_cmd};
 use self::commands::runtime::RunArgs;
 use self::commands::version::{VersionCommand, version_cmd};
@@ -99,6 +100,10 @@ pub enum Command {
     #[command(subcommand)]
     Daemon(DaemonCommand),
 
+    /// Develop AstrBot SDK plugins.
+    #[command(subcommand)]
+    Dev(DevCommand),
+
     /// Internal Windows console CTRL+C helper (not for direct use).
     /// Takes an instance ID and resolves the target PID from the daemon.
     #[command(name = "__ctrlc", hide = true)]
@@ -152,6 +157,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Component(cmd) => component_cmd(&mut ctx, cmd).await,
         Command::Config(cmd) => config_cmd(&mut ctx, cmd),
         Command::Backup(cmd) => backup_cmd(&ctx, cmd).await,
+        Command::Dev(cmd) => dev_cmd(&ctx, cmd).await,
         Command::Daemon(cmd) => daemon_cmd(&ctx, cmd).await,
         Command::CtrlcHelper { .. } => Ok(0),
     }

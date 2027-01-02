@@ -167,11 +167,14 @@ dependencies = [
  "env_logger",
  "log",
  "predicates",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]

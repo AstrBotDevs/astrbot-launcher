@@ -1,0 +1,36 @@
+# {project}
+
+This AstrBot SDK plugin requires Python 3.12 or later. Edit `main.py` to change
+the plugin's behavior. Declare dependencies in `pyproject.toml` and permissions
+in `metadata.yaml`.
+
+## Try the plugin
+
+From the project directory, run
+
+```sh
+astr dev plugin check
+astr dev plugin run
+```
+
+The Runner listens on `ws://127.0.0.1:6196`. In a local AstrBot instance
+with remote plugin support, open **Install Extension → Remote Plugin**,
+enter the URL and review the requested permissions. Keep the Runner running
+while you test. Press Ctrl+C to stop it.
+
+Use `--port 6200` to change the port. On a shared machine, set
+`ASTRBOT_RUNNER_TOKEN` before starting the Runner and enter the same token in
+AstrBot. Keep the token out of version control.
+
+To use a Launcher-managed instance, run `astr dev plugin run --instance <id>`.
+Find its ID with `astr instance list`. The CLI uses the instance's registration
+and handles the connection automatically.
+
+{example}
+
+## Prepare a release
+
+Preview the files with `astr dev plugin pack --dry-run`. Run
+`astr dev plugin pack` to create the archive.
+
+[Read the AstrBot plugin SDK guide](https://astrbotdevs.github.io/astrbot-plugin-sdk/).

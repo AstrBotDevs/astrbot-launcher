@@ -1,0 +1,20 @@
+from random import randint
+from typing import Annotated
+
+from astrbot_plugin import Star, on
+
+
+class {class_name}(Star):
+    @on.tool(name="roll_dice", description="Roll dice and report each roll and the total.")
+    async def roll_dice(
+        self,
+        count: Annotated[int, "Number of dice (1 to 20, default 1)"] = 1,
+        sides: Annotated[int, "Sides per die (2 to 100, default 6)"] = 6,
+    ) -> str:
+        if type(count) is not int or not 1 <= count <= 20:
+            return "count must be an integer from 1 to 20."
+        if type(sides) is not int or not 2 <= sides <= 100:
+            return "sides must be an integer from 2 to 100."
+
+        rolls = [randint(1, sides) for _ in range(count)]
+        return f"{{count}}d{{sides}} → {{rolls}} (total {{sum(rolls)}})"
