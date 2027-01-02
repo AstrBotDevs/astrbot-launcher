@@ -27,6 +27,7 @@ fn build_astr_sidecar() -> Result<(), Box<dyn Error>> {
     let mut cmd = Command::new(env::var_os("CARGO").ok_or("missing CARGO")?);
     cmd.current_dir(&manifest_dir).args([
         "build",
+        "--no-default-features", // Launcher owns the sidecar, including upgrades.
         "--package",
         "astr-cli",
         "--bin",

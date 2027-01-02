@@ -1,0 +1,47 @@
+#!/bin/sh
+# Generated for one release by cli_release.py. Trust only the official release URL.
+# Parse the whole installer before executing it, including when piped into sh.
+(
+    set -eu
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    bin="$HOME/.local/bin"
+    if [ -e "$bin/astr" ] || [ -L "$bin/astr" ]; then
+        fail "$bin/astr already exists. For an existing standalone installation, run '$bin/astr' update."
+    fi
+
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64|Darwin-aarch64) target=aarch64-apple-darwin ;;
+        Darwin-x86_64) target=x86_64-apple-darwin ;;
+        Linux-aarch64|Linux-arm64) target=aarch64-unknown-linux-gnu ;;
+        Linux-x86_64) target=x86_64-unknown-linux-gnu ;;
+        *) fail "Unsupported platform: $(uname -s) $(uname -m)" ;;
+    esac
+    case "$target" in
+        aarch64-apple-darwin) expected='@aarch64-apple-darwin@' ;;
+        x86_64-apple-darwin) expected='@x86_64-apple-darwin@' ;;
+        aarch64-unknown-linux-gnu) expected='@aarch64-unknown-linux-gnu@' ;;
+        x86_64-unknown-linux-gnu) expected='@x86_64-unknown-linux-gnu@' ;;
+    esac
+
+    mkdir -p "$bin"
+    tmp=$(mktemp -d "$bin/.astr-install.XXXXXXXX")
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 \
+        -o "$tmp/astr.tar.gz" "@release@/astr-$target.tar.gz"
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum < "$tmp/astr.tar.gz")
+    else
+        digest=$(shasum -a 256 < "$tmp/astr.tar.gz")
+    fi
+    [ "${digest%% *}" = "$expected" ] || fail 'astr archive failed SHA-256 verification'
+    tar -xzf "$tmp/astr.tar.gz" -C "$tmp" astr
+    chmod 755 "$tmp/astr"
+    # Link into place without overwriting an existing executable or following a symlink.
+    ln "$tmp/astr" "$bin/astr"
+    printf 'Installed astr @version@ to %s/astr\n' "$bin"
+    case ":${PATH:-}:" in
+        *":$bin:"*) ;;
+        *) echo "Add this to your shell profile: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+    esac
+)

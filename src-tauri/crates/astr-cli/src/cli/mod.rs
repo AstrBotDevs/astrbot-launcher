@@ -24,6 +24,7 @@ use self::commands::daemon::{DaemonCommand, daemon_cmd};
 use self::commands::dev::{DevCommand, dev_cmd};
 use self::commands::instance::{InstanceCommand, instance_cmd};
 use self::commands::runtime::RunArgs;
+use self::commands::update::{UpdateArgs, update_cmd};
 use self::commands::version::{VersionCommand, version_cmd};
 use self::context::{CliContext, OutputFormat};
 
@@ -87,6 +88,9 @@ pub enum Command {
     /// Download and manage AstrBot release archives.
     #[command(subcommand)]
     Version(VersionCommand),
+    /// Check for and install updates to the astr CLI binary itself.
+    #[cfg_attr(not(feature = "self-update"), command(hide = true))]
+    SelfUpdate(UpdateArgs),
     /// Install and inspect managed Python, uv, and Node.js runtimes.
     #[command(subcommand)]
     Component(ComponentCommand),
@@ -154,6 +158,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Run(args) => commands::runtime::run(&ctx, args).await,
         Command::Instance(cmd) => instance_cmd(&ctx, cmd).await,
         Command::Version(cmd) => version_cmd(&ctx, cmd).await,
+        Command::SelfUpdate(args) => update_cmd(&ctx, args).await,
         Command::Component(cmd) => component_cmd(&mut ctx, cmd).await,
         Command::Config(cmd) => config_cmd(&mut ctx, cmd),
         Command::Backup(cmd) => backup_cmd(&ctx, cmd).await,

@@ -7,4 +7,5 @@ pub mod daemon;
 pub mod dev;
 pub mod instance;
 pub mod runtime;
+pub mod update;
 pub mod version;

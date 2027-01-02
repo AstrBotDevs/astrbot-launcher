@@ -27,6 +27,20 @@ jobs:
       - name: Crate boundary check
         run: pnpm run check:boundaries
 
+  cli-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check CLI release packaging and install scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign shellcheck
+          shellcheck scripts/install.sh.in
+          python3 scripts/test_cli_release.py
+
   rust:
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -70,6 +84,9 @@ jobs:
         run: |
           cargo build -p astr-cli --locked
           uv run --no-config --isolated --no-project --python 3.12 --with astrbot-plugin-sdk==0.0.1a1 python -I -B crates/astr-cli/tests/plugin_workflow.py target/debug/astr -v
+      - name: Check bundled CLI has no self-update
+        working-directory: src-tauri
+        run: cargo test -p astr-cli --no-default-features --locked --test cli only_standalone_builds_offer_self_update
       - name: Full workspace tests (incl. e2e)
         if: matrix.platform == 'ubuntu-latest'
         working-directory: src-tauri

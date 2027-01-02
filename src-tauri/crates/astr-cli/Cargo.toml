@@ -1,6 +1,6 @@
 [package]
 name = "astr-cli"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 description = "Command-line deployment and lifecycle manager for AstrBot"
 license = "MIT"
@@ -8,6 +8,11 @@ license = "MIT"
 [[bin]]
 name = "astr"
 path = "src/main.rs"
+
+[features]
+default = []
+# Only the standalone release owns its executable. The Tauri sidecar never opts in.
+self-update = ["astr-cli-lib/self-update"]
 
 [dependencies]
 # The CLI participates in the shared init boundary: it must run the legacy

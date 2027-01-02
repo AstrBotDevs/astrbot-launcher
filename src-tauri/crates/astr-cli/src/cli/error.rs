@@ -38,9 +38,9 @@ fn recovery_hint(err: &AppError) -> Option<&'static str> {
         ErrorKind::VersionNotFound => Some("run `astr version list` to see available releases"),
         ErrorKind::PythonNotInstalled => Some("run `astr component install python`"),
         ErrorKind::DaemonUnavailable => Some("run `astr daemon status` or check logs/daemon.log"),
-        ErrorKind::ProtocolMismatch => {
-            Some("run `astr daemon stop` and retry to start a matching daemon")
-        }
+        ErrorKind::ProtocolMismatch => Some(
+            "check that the CLI and Launcher use compatible daemon protocols before restarting",
+        ),
         _ => None,
     }
 }

@@ -5,16 +5,22 @@ on:
     tags:
       - 'v*'
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare-release:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
     outputs:
+      release_id: ${{ steps.build-release-body.outputs.release_id }}
       release_body: ${{ steps.build-release-body.outputs.release_body }}
     steps:
       - id: build-release-body
-        name: Build bilingual release body
+        name: Prepare shared draft release
         uses: actions/github-script@v7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -78,6 +84,7 @@ jobs:
             }
 
             const zhDownloadLines = [
+              `- 独立 astr CLI：macOS / Linux ${link('install.sh')}，Windows ${link('install.ps1')}`,
               `- Windows x64：下载 EXE 安装包 ${link(winX64)}`,
               `- Windows ARM64：下载 EXE 安装包 ${link(winArm64)}`,
               `- Debian / Ubuntu（x64）：下载 DEB 包 ${link(linuxX64Deb)}`,
@@ -91,6 +98,7 @@ jobs:
             ];
 
             const enDownloadLines = [
+              `- Standalone astr CLI: macOS / Linux ${link('install.sh')}, Windows ${link('install.ps1')}`,
               `- Windows x64: use EXE installer ${link(winX64)}`,
               `- Windows ARM64: use EXE installer ${link(winArm64)}`,
               `- Debian / Ubuntu (x64): use DEB package ${link(linuxX64Deb)}`,
@@ -133,8 +141,24 @@ jobs:
             );
             const body = bodyLines.join('\n');
 
-            core.setOutput('release_body', body);
-            core.info(`Prepared release body for ${currentTag}.`);
+            // The GUI and CLI upload disjoint assets to the same draft. On retries,
+            // reuse the draft but never modify an already published version.
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            let draft = releases.find(r => r.tag_name === currentTag);
+            if (draft && !draft.draft) throw new Error(`${currentTag} is already published`);
+            const name = `[Building] App ${currentTag}`;
+            if (!draft) {
+              const {data} = await github.rest.repos.createRelease({
+                owner, repo, tag_name: currentTag, name, body, draft: true,
+              });
+              draft = data;
+            } else {
+              await github.rest.repos.updateRelease({owner, repo, release_id: draft.id, name});
+            }
+            core.setOutput('release_id', draft.id);
+            core.setOutput('release_body', draft.body || body);
 
   verify:
     runs-on: ubuntu-latest
@@ -146,8 +170,19 @@ jobs:
         with:
           node-version: lts/*
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check tag, workspace and desktop versions
+        run: python3 -c 'import os; from scripts.cli_release import check_version; check_version(os.environ["GITHUB_REF_NAME"])'
+
+      - name: Install uv for integration tests
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -160,14 +195,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 
-      - name: Run astr-cli-lib unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib --all-features --locked
+      - name: Test standalone CLI and library
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib -p astr-cli --all-features --locked
+
+      - name: Check bundled CLI has no self-update
+        run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli --no-default-features --locked --test cli only_standalone_builds_offer_self_update
 
       - name: Run library end-to-end tests
         run: cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib-e2e --locked
 
   publish-tauri:
-    needs: [prepare-release, verify]
+    needs: prepare-release
     permissions:
       contents: write
     strategy:
@@ -276,9 +314,148 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           tagName: ${{ github.ref_name }}
-          releaseName: 'App v__VERSION__'
+          releaseId: ${{ needs.prepare-release.outputs.release_id }}
           releaseBody: ${{ needs.prepare-release.outputs.release_body }}
-          releaseDraft: true
-          prerelease: false
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
+
+  build-astr:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: 'macos-latest'
+            target: 'aarch64-apple-darwin'
+          - platform: 'macos-latest'
+            target: 'x86_64-apple-darwin'
+          - platform: 'ubuntu-22.04'
+            target: 'x86_64-unknown-linux-gnu'
+          - platform: 'ubuntu-22.04-arm'
+            target: 'aarch64-unknown-linux-gnu'
+          - platform: 'windows-latest'
+            target: 'x86_64-pc-windows-msvc'
+          - platform: 'windows-11-arm'
+            target: 'aarch64-pc-windows-msvc'
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build astr CLI
+        working-directory: src-tauri
+        run: cargo build --release -p astr-cli --bin astr --features self-update --locked --target ${{ matrix.target }}
+
+      - name: Package astr CLI archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ASSET_NAME: astr-${{ matrix.target }}.tar.gz
+        run: |
+          set -euo pipefail
+          if [[ "$TARGET" == *windows* ]]; then
+            BIN_NAME="astr.exe"
+          else
+            BIN_NAME="astr"
+          fi
+          mkdir -p stage-pkg
+          cp "src-tauri/target/$TARGET/release/$BIN_NAME" "stage-pkg/$BIN_NAME"
+          tar -czf "$ASSET_NAME" -C stage-pkg "$BIN_NAME"
+          tar -tzf "$ASSET_NAME"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astr-cli-${{ matrix.target }}
+          path: astr-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish-astr-cli:
+    needs: [prepare-release, build-astr]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Setup node
+        uses: actions/setup-node@v6
+        with:
+          node-version: lts/*
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install signing and verification tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Download astr CLI archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: astr-cli-*
+          path: cli-dist
+          merge-multiple: true
+
+      - name: Sign astr CLI archives
+        env:
+          CI: 'true'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for f in cli-dist/*.tar.gz; do
+            pnpm tauri signer sign "$f"
+          done
+
+      - name: Verify all six signatures and generate astr.json and pinned installers
+        run: python3 scripts/cli_release.py
+
+      - name: Upload standalone CLI assets to the shared draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            cli-dist/*.tar.gz cli-dist/*.tar.gz.sig cli-dist/astr.json \
+            cli-dist/install.sh cli-dist/install.ps1
+
+  finalize-draft:
+    needs: [prepare-release, publish-tauri, publish-astr-cli]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check both distributions before marking the draft ready for manual publication
+        uses: actions/github-script@v7
+        env:
+          RELEASE_ID: ${{ needs.prepare-release.outputs.release_id }}
+        with:
+          script: |
+            const {owner, repo} = context.repo;
+            const release_id = Number(process.env.RELEASE_ID);
+            const {data} = await github.rest.repos.getRelease({owner, repo, release_id});
+            if (!data.draft || data.tag_name !== process.env.GITHUB_REF_NAME) {
+              throw new Error('Expected a draft for the current tag');
+            }
+            const names = new Set(data.assets.filter(a => a.state === 'uploaded' && a.size > 0).map(a => a.name));
+            const packages = [...names].filter(n => n.startsWith('astr-') && n.endsWith('.tar.gz'));
+            if (packages.length !== 6) throw new Error('Expected six standalone CLI packages');
+            const required = ['latest.json', 'astr.json', 'install.sh', 'install.ps1', ...packages.map(n => n + '.sig')];
+            for (const name of required) {
+              if (!names.has(name)) throw new Error(`Missing release asset: ${name}`);
+            }
+            // Only change the title. Publication stays manual.
+            await github.rest.repos.updateRelease({
+              owner, repo, release_id, name: `App ${data.tag_name}`,
+            });
