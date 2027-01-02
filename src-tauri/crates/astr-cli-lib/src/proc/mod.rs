@@ -21,8 +21,12 @@ mod win_api;
 
 #[cfg(target_os = "windows")]
 pub use control::broadcast_console_ctrl_c;
+#[cfg(unix)]
+pub(crate) use control::signal_child_group;
 pub use control::{ShutdownOptions, force_kill, graceful_shutdown};
 pub use ctrlc::run_ctrlc_helper;
+#[cfg(unix)]
+pub(crate) use identity::pid_is_absent;
 pub use identity::{
     JobGuard, can_signal_expected_process, is_expected_process_alive, is_process_alive,
     resolve_process_executable_path,

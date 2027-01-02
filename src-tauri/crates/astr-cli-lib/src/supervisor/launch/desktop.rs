@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 
-use super::{StartupSignal, wait_for_exit};
+use super::{DirectChild, StartupSignal};
 
 const DESKTOP_STARTUP_VALIDATION_SETTLE: Duration = Duration::from_millis(150);
 
@@ -21,7 +21,7 @@ pub(super) async fn confirm_desktop_startup(
     validation_failed: &AtomicBool,
     startup_rx: &mut mpsc::UnboundedReceiver<StartupSignal>,
     stop_rx: &mut watch::Receiver<bool>,
-    exit_rx: &watch::Receiver<bool>,
+    child: &DirectChild,
 ) -> DesktopConfirmation {
     if validation_failed.load(Ordering::Acquire) {
         return DesktopConfirmation::ValidationFailed;
@@ -54,7 +54,7 @@ pub(super) async fn confirm_desktop_startup(
                     };
                 }
             }
-            _ = wait_for_exit(exit_rx) => {
+            _ = child.wait() => {
                 return DesktopConfirmation::ExitedEarly;
             }
             _ = &mut settle => {

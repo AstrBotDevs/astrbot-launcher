@@ -4,7 +4,6 @@
 mod desktop;
 
 use crate::runtime::spec::matches_marker;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -18,6 +17,7 @@ use crate::proc;
 use crate::progress::{EventSink, ProgressEvent};
 use crate::runtime::spec::LaunchSpec;
 
+use super::child::DirectChild;
 use super::state::{RunningProcess, Supervisor, resolve_child_executable_path};
 use desktop::{DesktopConfirmation, confirm_desktop_startup};
 
@@ -73,52 +73,17 @@ pub(super) async fn launch_with_fallback(
 }
 
 async fn terminate_failed_attempt(failed: FailedAttempt) -> Result<()> {
-    let FailedAttempt {
-        pid,
-        executable_path,
-        allowed_executables,
-        mut exit_rx,
-        _job_guard,
-        reader_tasks,
-    } = failed;
     // Dropping the job guard triggers KILL_ON_JOB_CLOSE on Windows.
     #[cfg(target_os = "windows")]
-    drop(_job_guard);
-
-    let killed = if proc::can_signal_expected_process(pid, &allowed_executables) {
-        if let Err(e) = proc::force_kill(pid, &executable_path, &allowed_executables).await {
-            log::warn!("Failed to kill failed startup attempt (PID {pid}): {e}");
-        }
-        true
-    } else {
-        false
-    };
-
-    let wait_timeout = if killed || cfg!(target_os = "windows") {
-        DESKTOP_FALLBACK_EXIT_TIMEOUT
-    } else {
-        Duration::from_millis(200)
-    };
-
-    let wait_result = tokio::time::timeout(wait_timeout, async {
-        while !*exit_rx.borrow() {
-            if exit_rx.changed().await.is_err() {
-                break;
-            }
-        }
-    })
-    .await;
-
-    for task in reader_tasks {
+    drop(failed._job_guard);
+    let result = failed
+        .child
+        .kill_and_wait(DESKTOP_FALLBACK_EXIT_TIMEOUT)
+        .await;
+    for task in failed.reader_tasks {
         task.abort();
     }
-
-    if wait_result.is_err() && proc::is_expected_process_alive(pid, &executable_path) {
-        return Err(AppError::process(format!(
-            "Failed attempt process (PID {pid}) remained alive before fallback"
-        )));
-    }
-    Ok(())
+    result
 }
 
 async fn spawn_attempt(
@@ -135,6 +100,11 @@ async fn spawn_attempt(
         .stderr(std::process::Stdio::piped());
 
     proc::configure_spawn(&mut cmd);
+    #[cfg(unix)]
+    let spawn_lock =
+        crate::locking::FileLock::try_acquire(&sup.paths, &format!("core-{}", spec.instance_id))?;
+    #[cfg(unix)]
+    spawn_lock.guard_child(cmd.as_std_mut())?;
 
     // Create the kill-on-close job BEFORE spawning so the child can be
     // assigned the instant it exists — the spawn→assign gap is the only
@@ -147,6 +117,11 @@ async fn spawn_attempt(
             spec.instance_id
         ))
     })?;
+
+    // The child has acquired its own POSIX lock before exec.
+    drop(cmd);
+    #[cfg(unix)]
+    drop(spawn_lock);
 
     // Assignment must succeed before this attempt may run; there is no
     // unprotected fallback mode. The tokio child wrapper exposes only the
@@ -182,19 +157,10 @@ async fn spawn_attempt(
         .take()
         .ok_or_else(|| AppError::process("Failed to capture stderr"))?;
 
-    let (exit_tx, exit_rx) = watch::channel(false);
+    let child = DirectChild::track(child);
     let (startup_tx, mut startup_rx) = mpsc::unbounded_channel::<StartupSignal>();
     let validation_failed = Arc::new(AtomicBool::new(false));
     let mut reader_tasks = Vec::new();
-
-    // Notify waiters the instant the child vanishes; the exit details
-    // themselves are intentionally not tracked.
-    {
-        reader_tasks.push(tokio::spawn(async move {
-            let _ = child.wait().await;
-            exit_tx.send_replace(true);
-        }));
-    }
 
     // Stderr reader.
     {
@@ -295,7 +261,7 @@ async fn spawn_attempt(
                                     &validation_failed,
                                     &mut startup_rx,
                                     stop_rx,
-                                    &exit_rx,
+                                    &child,
                                 ).await {
                                     DesktopConfirmation::Confirmed => break WaitResult::Ready,
                                     DesktopConfirmation::ValidationFailed => break WaitResult::ValidationFailed,
@@ -310,7 +276,7 @@ async fn spawn_attempt(
                         }
                     }
                 }
-                _ = wait_for_exit(&exit_rx) => {
+                _ = child.wait() => {
                     break WaitResult::EarlyExit(
                         "Instance exited before startup completed".to_string(),
                     );
@@ -322,10 +288,7 @@ async fn spawn_attempt(
 
     let stop_requested = *stop_rx.borrow();
     let failed_attempt = FailedAttempt {
-        pid,
-        executable_path,
-        allowed_executables: spec.allowed_executables.clone(),
-        exit_rx,
+        child,
         _job_guard: job_guard,
         reader_tasks,
     };
@@ -333,8 +296,9 @@ async fn spawn_attempt(
     match wait_outcome {
         WaitResult::Ready => Ok(AttemptOutcome::Started(Box::new(RunningProcess {
             pid,
-            executable_path: failed_attempt.executable_path,
-            allowed_executables: failed_attempt.allowed_executables,
+            child: Some(failed_attempt.child),
+            executable_path,
+            allowed_executables: spec.allowed_executables.clone(),
             shutdown_timeout_secs: spec.shutdown_timeout_secs,
             ctrlc_helper_exe: spec.ctrlc_helper_exe.clone(),
             desktop_session_secret,
@@ -351,9 +315,7 @@ async fn spawn_attempt(
             )))
         }
         WaitResult::EarlyExit(detail) => {
-            for task in failed_attempt.reader_tasks {
-                task.abort();
-            }
+            terminate_failed_attempt(failed_attempt).await?;
             if stop_requested {
                 Err(AppError::process(format!(
                     "Startup of instance {} cancelled",
@@ -369,27 +331,8 @@ async fn spawn_attempt(
                 spec.instance_id,
                 spec.startup_timeout_secs
             );
-            if proc::can_signal_expected_process(pid, &spec.allowed_executables) {
-                let _ = proc::force_kill(
-                    pid,
-                    &failed_attempt.executable_path,
-                    &spec.allowed_executables,
-                )
-                .await;
-            }
-            for task in failed_attempt.reader_tasks {
-                task.abort();
-            }
+            terminate_failed_attempt(failed_attempt).await?;
             Err(AppError::startup_timeout())
-        }
-    }
-}
-
-pub(super) async fn wait_for_exit(rx: &watch::Receiver<bool>) {
-    let mut rx = rx.clone();
-    while !*rx.borrow() {
-        if rx.changed().await.is_err() {
-            break;
         }
     }
 }
@@ -413,10 +356,7 @@ enum AttemptOutcome {
 }
 
 struct FailedAttempt {
-    pid: u32,
-    executable_path: PathBuf,
-    allowed_executables: Vec<PathBuf>,
-    exit_rx: watch::Receiver<bool>,
+    child: DirectChild,
     _job_guard: proc::JobGuard,
     reader_tasks: Vec<JoinHandle<()>>,
 }

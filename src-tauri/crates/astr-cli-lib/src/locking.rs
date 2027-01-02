@@ -1,4 +1,4 @@
-//! Cross-process advisory file locks backed by the OS (`fs4`).
+//! Cross-process advisory file locks backed by the OS.
 //!
 //! Locks are released automatically by the operating system when the holding
 //! process exits — including crashes — so a stale lock file can never wedge a
@@ -7,7 +7,11 @@
 //! metadata: other processes only need to know *whether* a resource is busy,
 //! never who holds it, since when, or why.
 
-use std::fs::{File, OpenOptions};
+#[cfg(unix)]
+mod child;
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::error::{AppError, ErrorKind, Result};
@@ -20,7 +24,8 @@ use crate::paths::Paths;
 /// (or the whole process) going away *is* the release.
 #[derive(Debug)]
 pub struct FileLock {
-    _file: File,
+    file: File,
+    path: PathBuf,
 }
 
 impl FileLock {
@@ -31,13 +36,13 @@ impl FileLock {
     /// coordination, daemon restore. User-facing instance operations should
     /// prefer [`Self::try_acquire`] so conflicts fail fast instead of waiting.
     pub fn acquire(paths: &Paths, name: &str, timeout: Duration) -> Result<Self> {
-        let (file, lock_path) = Self::open(paths, name)?;
+        let guard = Self::open(paths, name)?;
         let deadline = Instant::now() + timeout;
         let mut logged_wait = false;
         loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::WouldBlock) => {
+            match guard.try_lock() {
+                Ok(()) => return Ok(guard),
+                Err(TryLockError::WouldBlock) => {
                     if Instant::now() >= deadline {
                         return Err(AppError::new(
                             ErrorKind::InstanceBusy,
@@ -52,10 +57,10 @@ impl FileLock {
                     }
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(std::fs::TryLockError::Error(e)) => {
+                Err(TryLockError::Error(e)) => {
                     return Err(AppError::io(format!(
                         "Failed to acquire lock {}: {e}",
-                        lock_path.display()
+                        guard.path.display()
                     )));
                 }
             }
@@ -68,16 +73,16 @@ impl FileLock {
     /// one call both detects the conflict and provides the mutual exclusion,
     /// with no separate pre-check.
     pub fn try_acquire(paths: &Paths, name: &str) -> Result<Self> {
-        let (file, lock_path) = Self::open(paths, name)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(std::fs::TryLockError::WouldBlock) => Err(AppError::new(
+        let guard = Self::open(paths, name)?;
+        match guard.try_lock() {
+            Ok(()) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err(AppError::new(
                 ErrorKind::InstanceBusy,
                 format!("Resource '{name}' is locked by another process"),
             )),
-            Err(std::fs::TryLockError::Error(e)) => Err(AppError::io(format!(
+            Err(TryLockError::Error(e)) => Err(AppError::io(format!(
                 "Failed to acquire lock {}: {e}",
-                lock_path.display()
+                guard.path.display()
             ))),
         }
     }
@@ -99,6 +104,43 @@ impl FileLock {
         })
     }
 
+    /// Separate from the operation lock: a healthy daemon must still be
+    /// able to stop or restart the Core while it holds this lock.
+    pub(crate) fn core_is_held(paths: &Paths, id: &str) -> Result<bool> {
+        Self::is_held(paths, &format!("core-{id}"))
+    }
+
+    pub(crate) fn ensure_core_stopped(paths: &Paths, id: &str) -> Result<()> {
+        if Self::core_is_held(paths, id)? {
+            return Err(AppError::instance_running(id));
+        }
+        Ok(())
+    }
+
+    // A launch spans two locks: the parent holds the ordinary gate,
+    // then the direct child takes a process-owned lock before exec.
+    fn try_lock(&self) -> std::result::Result<(), TryLockError> {
+        self.file.try_lock()?;
+        #[cfg(unix)]
+        if Self::child_is_running(&self.path).map_err(TryLockError::Error)? {
+            self.file.unlock().map_err(TryLockError::Error)?;
+            return Err(TryLockError::WouldBlock);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn child_is_running(path: &std::path::Path) -> std::io::Result<bool> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if name.starts_with("instance-") || name.starts_with("core-") {
+            return child::held(path);
+        }
+        Ok(false)
+    }
+
     /// Non-blocking probe: is the resource currently held?
     ///
     /// A missing lock file means "free"; I/O errors are propagated so callers
@@ -108,7 +150,13 @@ impl FileLock {
         let lock_path = paths.locks_dir().join(format!("{name}.lock"));
         let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(unix)]
+                return Self::child_is_running(&lock_path)
+                    .map_err(|e| AppError::io(format!("Cannot check child lock: {e}")));
+                #[cfg(not(unix))]
+                return Ok(false);
+            }
             Err(e) => {
                 return Err(AppError::io(format!(
                     "Cannot inspect lock {}: {e}",
@@ -116,18 +164,22 @@ impl FileLock {
                 )));
             }
         };
-        match file.try_lock() {
+        let guard = Self {
+            file,
+            path: lock_path,
+        };
+        match guard.try_lock() {
             // Probe handle drops here, immediately releasing the lock again.
             Ok(()) => Ok(false),
-            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
-            Err(std::fs::TryLockError::Error(e)) => Err(AppError::io(format!(
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(e)) => Err(AppError::io(format!(
                 "Cannot check lock {}: {e}",
-                lock_path.display()
+                guard.path.display()
             ))),
         }
     }
 
-    fn open(paths: &Paths, name: &str) -> Result<(File, std::path::PathBuf)> {
+    fn open(paths: &Paths, name: &str) -> Result<Self> {
         let locks_dir = paths.locks_dir();
         std::fs::create_dir_all(&locks_dir)
             .map_err(|e| AppError::io(format!("Failed to create locks dir: {e}")))?;
@@ -141,7 +193,10 @@ impl FileLock {
             .map_err(|e| {
                 AppError::io(format!("Failed to open lock {}: {e}", lock_path.display()))
             })?;
-        Ok((file, lock_path))
+        Ok(Self {
+            file,
+            path: lock_path,
+        })
     }
 }
 

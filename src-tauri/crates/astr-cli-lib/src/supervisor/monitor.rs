@@ -23,6 +23,7 @@ struct LiveSnapshot {
     run_id: RunId,
     port: u16,
     pid: u32,
+    child_alive: Option<bool>,
     executable_path: PathBuf,
     allowed_executables: Vec<PathBuf>,
     dashboard_enabled: bool,
@@ -88,6 +89,7 @@ impl Supervisor {
                         run_id: entry.run_id,
                         port: entry.port,
                         pid: p.pid,
+                        child_alive: p.child.as_ref().map(|child| !child.exited()),
                         executable_path: p.executable_path.clone(),
                         allowed_executables: p.allowed_executables.clone(),
                         dashboard_enabled: entry.dashboard_enabled,
@@ -153,6 +155,7 @@ impl Supervisor {
                                         new_pid,
                                         entry.port
                                     );
+                                    p.child = None;
                                     p.pid = new_pid;
                                     if let Some(path) =
                                         proc::resolve_process_executable_path(new_pid)
@@ -182,7 +185,14 @@ fn evaluate_liveness(entry: &LiveSnapshot, now: Instant) -> Option<MonitorOutcom
         });
     }
 
-    let (alive_failure_count, next_alive_check_at, new_pid) = probe_liveness(entry, now)?;
+    let alive = entry
+        .child_alive
+        .unwrap_or_else(|| proc::is_expected_process_alive(entry.pid, &entry.executable_path));
+    let (alive_failure_count, next_alive_check_at, new_pid) = if alive {
+        (0, None, None)
+    } else {
+        probe_liveness(entry, now)?
+    };
 
     if !entry.dashboard_enabled && next_alive_check_at.is_some() {
         return None;
@@ -202,25 +212,8 @@ fn probe_liveness(
     entry: &LiveSnapshot,
     now: Instant,
 ) -> Option<(u32, Option<Instant>, Option<u32>)> {
-    if proc::is_expected_process_alive(entry.pid, &entry.executable_path) {
-        return Some((0, None, None));
-    }
-
-    // Initial PID gone: AstrBot Core may have self-restarted into a new PID.
-    // Rediscover via TCP table filtered by our executable allowlist.
-    for new_pid in proc::find_pids_listening_on_port(entry.port, &entry.allowed_executables) {
-        if new_pid != entry.pid
-            && proc::can_signal_expected_process(new_pid, &entry.allowed_executables)
-        {
-            log::info!(
-                "Instance {} rediscovered on port {} with new PID {} (was {})",
-                entry.id,
-                entry.port,
-                new_pid,
-                entry.pid
-            );
-            return Some((0, None, Some(new_pid)));
-        }
+    if let Some(pid) = replacement_pid(entry.port, entry.pid, &entry.allowed_executables) {
+        return Some((0, None, Some(pid)));
     }
 
     let new_count = entry.alive_failure_count.saturating_add(1);
@@ -241,21 +234,14 @@ fn probe_liveness(
     entry: &LiveSnapshot,
     _now: Instant,
 ) -> Option<(u32, Option<Instant>, Option<u32>)> {
-    if proc::is_expected_process_alive(entry.pid, &entry.executable_path) {
-        return Some((0, None, None));
-    }
+    replacement_pid(entry.port, entry.pid, &entry.allowed_executables)
+        .map(|pid| (0, None, Some(pid)))
+}
 
-    // On Unix, if the initial child forked/exec'd a replacement on the same
-    // port, give it a brief chance to be discovered before declaring death.
-    if entry.port > 0 {
-        for new_pid in proc::find_pids_listening_on_port(entry.port, &entry.allowed_executables) {
-            if new_pid != entry.pid
-                && proc::can_signal_expected_process(new_pid, &entry.allowed_executables)
-            {
-                return Some((0, None, Some(new_pid)));
-            }
-        }
-    }
-
-    None
+/// Only adopt a replacement after verifying the listener against this
+/// instance's executable allowlist. An empty allowlist never grants ownership.
+pub(super) fn replacement_pid(port: u16, old_pid: u32, allowed: &[PathBuf]) -> Option<u32> {
+    proc::find_pids_listening_on_port(port, allowed)
+        .into_iter()
+        .find(|&pid| pid != old_pid && proc::can_signal_expected_process(pid, allowed))
 }

@@ -64,13 +64,16 @@ pub async fn collect_status_snapshot(
         .map(|(id, inst)| {
             let rt = runtime_map.get(id);
             let rt_active = rt.is_some_and(|r| r.state != InstanceState::Stopped);
+            // A surviving Unix Core can outlive its daemon. A replacement
+            // daemon has no slot for it and cannot safely signal it.
+            let untracked = !rt_active && FileLock::core_is_held(&ctx.paths, id).unwrap_or(true);
             // A daemon slot only owns the instance while it is actually
             // Starting/Live/Stopping; a stale history slot is display-only.
             let (state, pid, port) = match rt {
                 Some(r) if r.state != InstanceState::Stopped => {
                     (r.state, r.pid, if r.port > 0 { r.port } else { inst.port })
                 }
-                _ if daemon_uncertain => {
+                _ if daemon_uncertain || untracked => {
                     // Cannot confirm the managed process is down: refuse to
                     // report `Stopped` so dangerous ops stay blocked. Foreground
                     // sessions never change this: they hold the instance lock,
@@ -86,7 +89,7 @@ pub async fn collect_status_snapshot(
             // `try_acquire` anyway, and an interrupted-upgrade hint is safer
             // suppressed than shown for a still-running operation.
             let lock_name = format!("instance-{id}");
-            let busy = FileLock::is_held(&ctx.paths, &lock_name).unwrap_or(true);
+            let busy = untracked || FileLock::is_held(&ctx.paths, &lock_name).unwrap_or(true);
             // A pending backup only surfaces as "interrupted upgrade" when no
             // operation holds the resource: while the lock is held the upgrade
             // is simply still running (this process or another, e.g. the CLI).
@@ -195,7 +198,10 @@ pub async fn active_instance_ids(paths: &Paths) -> Result<Vec<String>> {
 pub async fn busy_instance_ids(ctx: &AppContext) -> Result<Vec<String>> {
     let mut ids = active_instance_ids(&ctx.paths).await?;
     for id in ctx.manifest()?.instances.keys() {
-        if FileLock::is_held(&ctx.paths, &format!("instance-{id}"))? && !ids.contains(id) {
+        if !ids.contains(id)
+            && (FileLock::is_held(&ctx.paths, &format!("instance-{id}"))?
+                || FileLock::core_is_held(&ctx.paths, id)?)
+        {
             ids.push(id.clone());
         }
     }
@@ -217,20 +223,26 @@ pub async fn collect_daemon_slots(
 ///
 /// Foreground exclusion is NOT this function's job: callers that mutate the
 /// instance hold (or fail to acquire) its exclusive lock, which a foreground
-/// `astr run` holds for its entire lifetime. This only checks the daemon.
+/// `astr run` holds for its entire lifetime. Check both the daemon slot
+/// and the independent Core lock, including when the daemon is offline.
 /// When the daemon cannot be queried at all this returns an error instead of
 /// assuming the instance is stopped — destructive callers (delete, restore,
 /// clear, repair) must not proceed on unverifiable state.
 pub async fn ensure_instance_stopped(ctx: &AppContext, instance_id: &str) -> Result<()> {
     crate::config::validate_instance_id(instance_id)?;
-    if let Some((mut client, _)) = DaemonClient::checked_session(&ctx.paths).await? {
-        let states = client.status(Some(instance_id)).await?;
-        if states
-            .iter()
-            .any(|info| info.state != InstanceState::Stopped)
-        {
-            return Err(crate::error::AppError::instance_running(instance_id));
-        }
+    if has_active_slot(&ctx.paths, instance_id).await? {
+        return Err(crate::error::AppError::instance_running(instance_id));
     }
-    Ok(())
+    FileLock::ensure_core_stopped(&ctx.paths, instance_id)
+}
+
+pub(super) async fn has_active_slot(paths: &Paths, id: &str) -> Result<bool> {
+    let Some((mut client, _)) = DaemonClient::checked_session(paths).await? else {
+        return Ok(false);
+    };
+    Ok(client
+        .status(Some(id))
+        .await?
+        .iter()
+        .any(|info| info.state != InstanceState::Stopped))
 }
