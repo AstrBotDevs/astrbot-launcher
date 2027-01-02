@@ -1,0 +1,69 @@
+{
+  "name": "astrbot-plugin",
+  "displayName": "AstrBot Plugin",
+  "description": "SDK diagnostics, decorator completions and entrypoint navigation for AstrBot Python plugins.",
+  "version": "0.0.1",
+  "publisher": "AstrBotDevs",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AstrBotDevs/astrbot-launcher.git",
+    "directory": "extensions/vscode"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "extensionKind": [
+    "workspace"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    },
+    "virtualWorkspaces": {
+      "supported": false
+    }
+  },
+  "activationEvents": [
+    "workspaceContains:metadata.yaml",
+    "workspaceContains:metadata.yml"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "astrbot.plugin.restart",
+        "title": "Restart Plugin Language Server",
+        "category": "AstrBot"
+      }
+    ],
+    "configuration": {
+      "title": "AstrBot Plugin",
+      "properties": {
+        "astrbot.plugin.astrPath": {
+          "type": "string",
+          "scope": "machine",
+          "default": "astr",
+          "description": "Absolute path to the astr executable, or astr to use PATH."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && esbuild src/extension.ts --bundle --minify --legal-comments=eof --platform=node --target=node20 --external:vscode --outfile=dist/extension.js",
+    "vscode:prepublish": "pnpm build",
+    "package": "pnpm dlx @vscode/vsce@4.1.1 package --no-dependencies"
+  },
+  "devDependencies": {
+    "@types/node": "^22",
+    "@types/vscode": "1.91.0",
+    "esbuild": "^0.27.4",
+    "typescript": "~5.9.3",
+    "vscode-languageclient": "12.0.0"
+  }
+}

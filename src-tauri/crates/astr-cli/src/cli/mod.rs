@@ -21,7 +21,7 @@ use self::commands::backup::{BackupCommand, backup_cmd};
 use self::commands::component::{ComponentCommand, component_cmd};
 use self::commands::config::{ConfigCommand, config_cmd};
 use self::commands::daemon::{DaemonCommand, daemon_cmd};
-use self::commands::dev::{DevCommand, dev_cmd};
+use self::commands::dev::{DevCommand, PluginCommand, dev_cmd};
 use self::commands::instance::{InstanceCommand, instance_cmd};
 use self::commands::runtime::RunArgs;
 use self::commands::update::{UpdateArgs, update_cmd};
@@ -116,6 +116,15 @@ pub enum Command {
 
 /// Entry point used by `src/main.rs`: runs the CLI and returns the process exit code.
 pub async fn run(cli: Cli) -> i32 {
+    if (cli.json || cli.json_stream)
+        && matches!(
+            cli.command,
+            Command::Dev(DevCommand::Plugin(PluginCommand::Lsp { .. }))
+        )
+    {
+        eprintln!("error: LSP owns stdout. Remove --json and --json-stream.");
+        return 2;
+    }
     let format = cli.output_format();
     match dispatch(cli).await {
         Ok(code) => code,
@@ -143,27 +152,26 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
         init_logging(cli.verbose, format);
     }
 
-    // Shared init boundary: import legacy launcher data BEFORE building the
-    // context (whose reconcile step writes default config/manifest), so the
-    // import never sees freshly invented "existing CLI state". Idempotent and
-    // marker-gated; the GUI shows the import report, the CLI needs the order.
     let paths = astr_cli_lib::paths::Paths::resolve(cli.data_dir.as_deref())?;
-    if let Err(err) = astr_cli_lib::migration::import_launcher_data(&paths) {
-        log::warn!("Legacy import check failed (ignored): {err}");
-    }
-
-    let mut ctx = CliContext::new(cli.data_dir.as_deref(), format, cli.yes, cli.quiet)?;
+    // An editor may start the language server automatically. Only commands
+    // needing application state should import data or create an instance.
+    let context = || {
+        if let Err(err) = astr_cli_lib::migration::import_launcher_data(&paths) {
+            log::warn!("Legacy import check failed (ignored): {err}");
+        }
+        CliContext::new(cli.data_dir.as_deref(), format, cli.yes, cli.quiet)
+    };
 
     match cli.command {
-        Command::Run(args) => commands::runtime::run(&ctx, args).await,
-        Command::Instance(cmd) => instance_cmd(&ctx, cmd).await,
-        Command::Version(cmd) => version_cmd(&ctx, cmd).await,
-        Command::SelfUpdate(args) => update_cmd(&ctx, args).await,
-        Command::Component(cmd) => component_cmd(&mut ctx, cmd).await,
-        Command::Config(cmd) => config_cmd(&mut ctx, cmd),
-        Command::Backup(cmd) => backup_cmd(&ctx, cmd).await,
-        Command::Dev(cmd) => dev_cmd(&ctx, cmd).await,
-        Command::Daemon(cmd) => daemon_cmd(&ctx, cmd).await,
+        Command::Run(args) => commands::runtime::run(&context()?, args).await,
+        Command::Instance(cmd) => instance_cmd(&context()?, cmd).await,
+        Command::Version(cmd) => version_cmd(&context()?, cmd).await,
+        Command::SelfUpdate(args) => update_cmd(&context()?, args).await,
+        Command::Component(cmd) => component_cmd(&mut context()?, cmd).await,
+        Command::Config(cmd) => config_cmd(&mut context()?, cmd),
+        Command::Backup(cmd) => backup_cmd(&context()?, cmd).await,
+        Command::Dev(cmd) => dev_cmd(&paths, context, cmd).await,
+        Command::Daemon(cmd) => daemon_cmd(&context()?, cmd).await,
         Command::CtrlcHelper { .. } => Ok(0),
     }
 }
