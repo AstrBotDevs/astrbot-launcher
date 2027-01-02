@@ -87,6 +87,7 @@ pub async fn start_instance(
                 _ => return Err(e),
             },
         };
+        FileLock::ensure_core_stopped(&ctx.paths, instance_id)?;
         // Lazy built-in init: a fresh `default` has an empty version; pick
         // one (newest installed, else latest stable) and persist it before
         // deploy consumes it. Deploy then downloads the archive on demand.
@@ -172,10 +173,14 @@ pub async fn stop_instance(
     // pretending a daemon stop reached it. Holding the lock through the stop
     // also keeps delete/repair from wiping the instance mid-stop.
     let _lock = FileLock::try_acquire_instance(&ctx.paths, instance_id)?;
-    match DaemonClient::checked_session(&ctx.paths).await? {
-        None => Ok(RuntimeInstanceInfo::stopped(instance_id)),
-        Some((mut client, _)) => client.stop(instance_id, force, wait).await,
+    let info = match DaemonClient::checked_session(&ctx.paths).await? {
+        None => RuntimeInstanceInfo::stopped(instance_id),
+        Some((mut client, _)) => client.stop(instance_id, force, wait).await?,
+    };
+    if info.state == InstanceState::Stopped {
+        FileLock::ensure_core_stopped(&ctx.paths, instance_id)?;
     }
+    Ok(info)
 }
 
 pub async fn restart_instance(
@@ -189,6 +194,12 @@ pub async fn restart_instance(
 
     let spec = {
         let _lock = FileLock::try_acquire_instance(&ctx.paths, instance_id)?;
+        // Only the owning daemon can stop a live Core as part of restart.
+        if FileLock::core_is_held(&ctx.paths, instance_id)?
+            && !super::status::has_active_slot(&ctx.paths, instance_id).await?
+        {
+            return Err(AppError::instance_running(instance_id));
+        }
         // Static launch preparation (deploy + spec assembly). The runtime port
         // availability check happens inside the daemon after the old process
         // has stopped, so a fixed port occupied by the instance itself never

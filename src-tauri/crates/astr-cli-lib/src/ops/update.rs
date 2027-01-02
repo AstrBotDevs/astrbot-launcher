@@ -124,15 +124,21 @@ pub async fn update_instance_flow(
             .next()
             .ok_or_else(|| AppError::daemon_unavailable("Missing instance status before update"))?
     } else {
-        // No daemon: nothing is daemon-managed, so the instance is verifiably
-        // stopped (only a foreground `astr run` could hold it, and that case
-        // was already rejected by the instance lock above).
         RuntimeInstanceInfo::stopped(instance_id)
     };
+    if daemon_state.state == InstanceState::Unknown {
+        return Err(AppError::daemon_unavailable(
+            "Cannot confirm Core state before update",
+        ));
+    }
     let was_active = matches!(
         daemon_state.state,
         InstanceState::Running | InstanceState::Starting | InstanceState::Stopping
     );
+
+    if !was_active {
+        FileLock::ensure_core_stopped(&ctx.paths, instance_id)?;
+    }
 
     match plan {
         InstanceUpdatePlan::None => {
@@ -175,6 +181,7 @@ pub async fn update_instance_flow(
                         "Daemon did not confirm shutdown before update",
                     ));
                 }
+                FileLock::ensure_core_stopped(&ctx.paths, instance_id)?;
             }
 
             update_instance(ctx, instance_id, options, ctx.sink()).await?;

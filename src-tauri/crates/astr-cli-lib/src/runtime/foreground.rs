@@ -17,8 +17,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::context::AppContext;
-use crate::error::{AppError, ErrorKind, Result};
-use crate::ipc::DaemonClient;
+use crate::error::{AppError, Result};
 use crate::locking::FileLock;
 use crate::proc;
 use crate::runtime::preflight::prepare_launch_spec;
@@ -34,27 +33,8 @@ pub async fn run_foreground(
     // Held for the whole run: this lock is the *only* registration a
     // foreground run needs. Any conflicting operation (another `astr run`,
     // `instance start`, delete/upgrade/repair/restore/...) fails to claim it.
-    let _instance_lock = FileLock::try_acquire(&ctx.paths, &format!("instance-{instance_id}"))
-        .map_err(|e| {
-            if e.kind() == ErrorKind::InstanceBusy {
-                AppError::instance_busy(
-                    instance_id,
-                    format!("Instance '{instance_id}' is busy: {e}"),
-                )
-            } else {
-                e
-            }
-        })?;
-
-    // Mutual exclusion with daemon-managed instances (never auto-start daemon here).
-    if let Some((mut client, _)) = DaemonClient::checked_session(&ctx.paths).await? {
-        let states = client.status(Some(instance_id)).await?;
-        if let Some(info) = states.first()
-            && info.state != crate::instance::types::InstanceState::Stopped
-        {
-            return Err(AppError::instance_running(instance_id));
-        }
-    }
+    let _instance_lock = FileLock::try_acquire_instance(&ctx.paths, instance_id)?;
+    crate::ops::ensure_instance_stopped(ctx, instance_id).await?;
 
     crate::instance::crud::ensure_instance_version(ctx, instance_id).await?;
 
@@ -63,6 +43,8 @@ pub async fn run_foreground(
     ctx.paths.probe_writable()?;
 
     let mut cmd = build_foreground_command(&spec);
+    #[cfg(unix)]
+    _instance_lock.guard_child(&mut cmd)?;
     // Create the kill-on-close job BEFORE spawning: a creation failure aborts
     // here (before any process exists, with the RAII lock still held), and
     // the child can be assigned the instant it exists. The residual
@@ -89,13 +71,9 @@ pub async fn run_foreground(
 
     let pid = child.id();
 
-    let executable =
-        proc::resolve_process_executable_path(pid).unwrap_or_else(|| spec.program.clone());
-
     log::info!("Foreground instance {instance_id} running (PID {pid})");
 
-    let exit_code =
-        wait_with_signal_forwarding(&mut child, pid, &executable, &spec, ctx.paths.root()).await?;
+    let exit_code = wait_with_signal_forwarding(&mut child, pid, &spec).await?;
 
     // Run finished (gracefully or not). The job cascade is the final safety
     // net for anything the child tree left behind; it fires before the
@@ -124,9 +102,7 @@ fn build_foreground_command(spec: &LaunchSpec) -> std::process::Command {
 async fn wait_with_signal_forwarding(
     child: &mut std::process::Child,
     pid: u32,
-    executable: &std::path::Path,
     spec: &LaunchSpec,
-    data_root: &std::path::Path,
 ) -> Result<i32> {
     #[cfg(unix)]
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
@@ -135,7 +111,8 @@ async fn wait_with_signal_forwarding(
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| AppError::process(format!("Failed to install SIGTERM handler: {e}")))?;
     #[cfg(target_os = "windows")]
-    let _ = data_root; // Unix-only: graceful_shutdown options need the data root.
+    let executable =
+        proc::resolve_process_executable_path(pid).unwrap_or_else(|| spec.program.clone());
 
     let shutdown_timeout = Duration::from_secs(spec.shutdown_timeout_secs.max(1));
 
@@ -159,6 +136,7 @@ async fn wait_with_signal_forwarding(
                     let _ = tokio::signal::ctrl_c().await;
                 }
             } => {
+                #[cfg(target_os = "windows")]
                 if !proc::can_signal_expected_process(pid, &spec.allowed_executables) {
                     continue;
                 }
@@ -170,27 +148,17 @@ async fn wait_with_signal_forwarding(
                 #[cfg(target_os = "windows")]
                 let _ = proc::broadcast_console_ctrl_c();
                 #[cfg(unix)]
-                {
-                    let options = proc::ShutdownOptions {
-                        data_root,
-                        helper_exe: None,
-                    };
-                    let _ = proc::graceful_shutdown(
-                        &spec.instance_id,
-                        pid,
-                        executable,
-                        &spec.allowed_executables,
-                        &options,
-                    )
-                    .await;
-                }
+                proc::signal_child_group(pid, false)?;
                 let deadline = Instant::now() + shutdown_timeout;
                 loop {
                     if let Some(status) = child.try_wait().map_err(|e| AppError::process(e.to_string()))? {
                         return Ok(exit_status_code(&status));
                     }
                     if Instant::now() >= deadline {
-                        let _ = proc::force_kill(pid, executable, &spec.allowed_executables).await;
+                        #[cfg(unix)]
+                        proc::signal_child_group(pid, true)?;
+                        #[cfg(target_os = "windows")]
+                        proc::force_kill(pid, &executable, &spec.allowed_executables).await?;
                         let status = child.wait().map_err(|e| AppError::process(e.to_string()))?;
                         return Ok(exit_status_code(&status));
                     }

@@ -9,3 +9,7 @@ mod cli_surface;
 mod output;
 #[allow(clippy::expect_used)]
 mod support;
+
+#[cfg(unix)]
+#[allow(clippy::expect_used)]
+mod lifetime;

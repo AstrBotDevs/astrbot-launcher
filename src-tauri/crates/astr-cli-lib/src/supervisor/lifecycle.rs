@@ -33,6 +33,21 @@ impl Supervisor {
         Ok(info)
     }
 
+    /// A deferred restore must not override a concurrent stop. Check intent
+    /// under the same operation lock as start/stop and never write it back.
+    pub(crate) async fn restore_if_desired(self: &Arc<Self>, spec: LaunchSpec) -> Result<()> {
+        let op_lock = self.instance_op_lock(&spec.instance_id);
+        let _guard = op_lock.lock().await;
+        if !crate::runtime::desired::load_desired_running(&self.paths).contains(&spec.instance_id) {
+            return Ok(());
+        }
+        let info = self
+            .start_locked(spec, false, &crate::progress::NullSink)
+            .await?;
+        log::info!("Restored instance {}", info.instance_id);
+        Ok(())
+    }
+
     async fn start_locked(
         self: &Arc<Self>,
         spec: LaunchSpec,
@@ -173,6 +188,7 @@ impl Supervisor {
             self.set_desired(instance_id, false);
         }
         let Some(target) = self.begin_stop(instance_id)? else {
+            FileLock::ensure_core_stopped(&self.paths, instance_id)?;
             return Ok(self.stop_snapshot(instance_id));
         };
         if wait {
@@ -206,6 +222,8 @@ impl Supervisor {
             .as_ref()
             .ok_or_else(|| AppError::instance_not_running(id))?;
         let target = StopTarget {
+            child: p.child.clone(),
+            dashboard_enabled: entry.dashboard_enabled,
             port: entry.port,
             pid: p.pid,
             executable_path: p.executable_path.clone(),
@@ -228,79 +246,14 @@ impl Supervisor {
         target: StopTarget,
         force: bool,
     ) -> Result<RuntimeInstanceInfo> {
-        let pid = target.pid;
-        let exe = &target.executable_path;
-        let allowed = &target.allowed_executables;
-        let signal = if force {
-            proc::force_kill(pid, exe, allowed).await
-        } else {
-            self.graceful_then_force(
-                id,
-                pid,
-                exe,
-                allowed,
-                target.shutdown_timeout_secs,
-                target.ctrlc_helper_exe.as_deref(),
-            )
-            .await
-        };
-        // A rediscovered process has no Child::wait callback. Confirm its
-        // identity directly, including when the signal raced with exit.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while proc::is_expected_process_alive(pid, exe) {
-            if signal.is_err() || Instant::now() >= deadline {
-                let mut state = lock_mutex_recover(&self.state, "Supervisor.state");
-                if let Some(entry) = state.slots.get_mut(id) {
-                    entry.apply(LifecycleEvent::StopFailed);
-                }
-                return Err(signal.err().unwrap_or_else(|| {
-                    AppError::process(format!("Instance '{id}' did not stop cleanly"))
-                }));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let result = target.stop(id, self.paths.root(), force).await;
         let mut state = lock_mutex_recover(&self.state, "Supervisor.state");
+        if let Err(e) = result {
+            apply_slot_event(&mut state, id, LifecycleEvent::StopFailed);
+            return Err(e);
+        }
         apply_slot_event(&mut state, id, LifecycleEvent::StopCompleted);
         Ok(self.snapshot_locked(&state, id))
-    }
-
-    async fn graceful_then_force(
-        &self,
-        instance_id: &str,
-        pid: u32,
-        exe: &Path,
-        allowed: &[PathBuf],
-        timeout_secs: u64,
-        helper_exe: Option<&Path>,
-    ) -> Result<()> {
-        if !proc::can_signal_expected_process(pid, allowed) {
-            return Ok(());
-        }
-
-        let options = proc::ShutdownOptions {
-            data_root: self.paths.root(),
-            helper_exe,
-        };
-        if let Err(e) = proc::graceful_shutdown(instance_id, pid, exe, allowed, &options).await {
-            log::warn!("Graceful shutdown signal to {instance_id} (PID {pid}) failed: {e}");
-        }
-
-        let timeout = Duration::from_secs(timeout_secs.max(1));
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if !proc::is_expected_process_alive(pid, exe) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-
-        log::warn!(
-            "Instance {instance_id} (PID {pid}) did not exit within {timeout:?}; force killing"
-        );
-        if proc::can_signal_expected_process(pid, allowed) {
-            proc::force_kill(pid, exe, allowed).await?;
-        }
-        Ok(())
     }
 
     pub async fn restart(
@@ -352,10 +305,141 @@ impl Supervisor {
 
 /// Signal parameters copied before releasing the state mutex.
 struct StopTarget {
+    child: Option<super::child::DirectChild>,
+    dashboard_enabled: bool,
     port: u16,
     pid: u32,
     executable_path: PathBuf,
     allowed_executables: Vec<PathBuf>,
     shutdown_timeout_secs: u64,
     ctrlc_helper_exe: Option<PathBuf>,
+}
+
+impl StopTarget {
+    async fn stop(self, id: &str, data_root: &Path, force: bool) -> Result<()> {
+        self.stop_process(id, data_root, force).await?;
+        // A self-restart can hand off the port before the next monitor tick.
+        // Keep the slot live for rediscovery instead of reporting Stopped or
+        // signalling another process based on its port alone.
+        if self.dashboard_enabled && self.port != 0 {
+            let replacement = tokio::task::spawn_blocking(move || {
+                super::monitor::replacement_pid(self.port, self.pid, &self.allowed_executables)
+            })
+            .await
+            .map_err(|e| AppError::process(format!("Cannot check Core listener: {e}")))?;
+            if let Some(pid) = replacement {
+                return Err(AppError::process(format!(
+                    "Instance '{id}' restarted with PID {pid} during stop. Retry after rediscovery."
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop_process(&self, id: &str, data_root: &Path, force: bool) -> Result<()> {
+        if self.child.as_ref().is_some_and(|child| child.exited()) {
+            return Ok(());
+        }
+        if !force {
+            if let Err(e) = self.interrupt(id, data_root).await {
+                log::warn!("Graceful shutdown signal to {id} failed: {e}");
+            }
+            let grace = Duration::from_secs(self.shutdown_timeout_secs.max(1));
+            if self.wait_for_exit(grace).await? {
+                return Ok(());
+            }
+            log::warn!("Instance {id} did not exit within {grace:?}; force killing");
+        }
+
+        let timeout = Duration::from_secs(15);
+        if let Some(child) = &self.child {
+            return child.kill_and_wait(timeout).await;
+        }
+        // Rediscovered processes have no Child handle. Retain identity
+        // checks both when signalling them and when polling for exit.
+        let signal =
+            proc::force_kill(self.pid, &self.executable_path, &self.allowed_executables).await;
+        if !proc::is_expected_process_alive(self.pid, &self.executable_path) {
+            return Ok(());
+        }
+        signal?;
+        if !self.wait_for_exit(timeout).await? {
+            return Err(AppError::process(format!(
+                "Instance '{id}' did not stop cleanly"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn interrupt(&self, id: &str, data_root: &Path) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(child) = &self.child {
+            child.interrupt();
+            return Ok(());
+        }
+        let options = proc::ShutdownOptions {
+            data_root,
+            helper_exe: self.ctrlc_helper_exe.as_deref(),
+        };
+        proc::graceful_shutdown(
+            id,
+            self.pid,
+            &self.executable_path,
+            &self.allowed_executables,
+            &options,
+        )
+        .await
+    }
+
+    async fn wait_for_exit(&self, timeout: Duration) -> Result<bool> {
+        if let Some(child) = &self.child {
+            return match tokio::time::timeout(timeout, child.wait()).await {
+                Ok(result) => result.map(|()| true),
+                Err(_) => Ok(false),
+            };
+        }
+        let deadline = Instant::now() + timeout;
+        while proc::is_expected_process_alive(self.pid, &self.executable_path) {
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::supervisor::child::DirectChild;
+
+    #[tokio::test]
+    async fn exited_child_with_a_verified_replacement_cannot_report_stopped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let exe =
+            proc::resolve_process_executable_path(std::process::id()).expect("test executable");
+        let child = tokio::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn");
+        let pid = child.id().expect("pid");
+        let child = DirectChild::track(child);
+        child.wait().await.expect("direct child exit");
+        let target = StopTarget {
+            child: Some(child),
+            dashboard_enabled: true,
+            port: listener.local_addr().expect("address").port(),
+            pid,
+            executable_path: PathBuf::from("/usr/bin/true"),
+            allowed_executables: vec![exe],
+            shutdown_timeout_secs: 1,
+            ctrlc_helper_exe: None,
+        };
+        let error = target
+            .stop("bot", Path::new("."), false)
+            .await
+            .expect_err("replacement");
+        assert!(error.to_string().contains(&std::process::id().to_string()));
+    }
 }

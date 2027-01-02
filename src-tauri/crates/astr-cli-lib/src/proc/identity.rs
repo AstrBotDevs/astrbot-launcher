@@ -41,6 +41,15 @@ pub(crate) fn is_process_alive(_pid: u32) -> bool {
     false
 }
 
+/// Only positive evidence of absence can confirm exit after a wait error.
+#[cfg(unix)]
+pub(crate) fn pid_is_absent(pid: u32) -> bool {
+    let Ok(pid) = libc_api::to_pid_t(pid) else {
+        return false;
+    };
+    pid > 0 && libc_api::kill(pid, 0).is_err_and(|e| e.raw_os_error() == Some(libc::ESRCH))
+}
+
 /// Normalize an executable path before storing or comparing.
 pub(crate) fn normalize_executable_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())

@@ -13,6 +13,7 @@ fn build_astr_sidecar() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=crates/astr-cli-lib/src");
     println!("cargo:rerun-if-changed=crates/astr-cli/Cargo.toml");
     println!("cargo:rerun-if-changed=crates/astr-cli/src");
+    println!("cargo:rerun-if-changed=crates/astr-cli/templates/plugin");
     println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
 

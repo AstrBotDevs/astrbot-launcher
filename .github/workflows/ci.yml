@@ -76,6 +76,14 @@ jobs:
           version: latest-known
           require-checksums: true
           enable-cache: false
+      - name: Validate plugin check and packaging rules
+        working-directory: src-tauri/crates/astr-cli-lib
+        run: uv run --no-config --isolated --no-project --python 3.12 --with astrbot-plugin-sdk==0.0.1a1 python -I -B -m unittest discover -s tests/python -v
+      - name: Exercise plugin CLI and WebSocket Runner
+        working-directory: src-tauri
+        run: |
+          cargo build -p astr-cli --locked
+          uv run --no-config --isolated --no-project --python 3.12 --with astrbot-plugin-sdk==0.0.1a1 python -I -B crates/astr-cli/tests/plugin_workflow.py target/debug/astr -v
       - name: Check bundled CLI has no self-update
         working-directory: src-tauri
         run: cargo test -p astr-cli --no-default-features --locked --test cli only_standalone_builds_offer_self_update
