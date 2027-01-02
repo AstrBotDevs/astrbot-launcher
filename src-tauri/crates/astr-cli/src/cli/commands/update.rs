@@ -1,4 +1,4 @@
-//! `astr update`: check for and install updates to the `astr` CLI binary itself.
+//! `astr self-update`: check for and install updates to the `astr` CLI binary itself.
 
 use clap::Args;
 
@@ -98,7 +98,7 @@ fn render_result(result: &SelfUpdateResult) {
         }
     } else if result.update_available {
         println!(
-            "A new version of astr is available: {} (current: {}). Run `astr update` to install.",
+            "A new version of astr is available: {} (current: {}). Run `astr self-update` to install.",
             result.latest_version, result.previous_version
         );
     } else {

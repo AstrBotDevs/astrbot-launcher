@@ -66,7 +66,7 @@ fn command_surface_disables_help_subcommand() {
         &["instance", "-h"][..],
         &["instance", "start", "-h"][..],
         &["version", "--help"][..],
-        &["update", "--help"][..],
+        &["self-update", "--help"][..],
         &["daemon", "-h"][..],
     ] {
         let mut cmd = astr();
@@ -97,13 +97,22 @@ fn command_surface_disables_help_subcommand() {
 
 #[test]
 fn only_standalone_builds_offer_self_update() {
+    Command::cargo_bin("astr")
+        .expect("bin")
+        .args(["update", "--help"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "unrecognized subcommand 'update'",
+        ));
+
     let temp = tempfile::tempdir().expect("tempdir");
     let mut help = Command::cargo_bin("astr").expect("bin");
     let out = help.arg("--help").output().expect("help");
     let help = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         help.lines()
-            .any(|line| line.split_whitespace().next() == Some("update")),
+            .any(|line| line.split_whitespace().next() == Some("self-update")),
         cfg!(feature = "self-update")
     );
 
@@ -111,7 +120,7 @@ fn only_standalone_builds_offer_self_update() {
     cmd.arg("--data-dir")
         .arg(temp.path())
         .env("ASTR_UPDATE_MANIFEST_URL", "invalid://no-network")
-        .args(["update", "--check"]);
+        .args(["self-update", "--check"]);
     let out = cmd.output().expect("check");
     assert!(!out.status.success());
     assert_eq!(

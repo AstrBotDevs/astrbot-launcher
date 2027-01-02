@@ -279,7 +279,7 @@ pub async fn apply_self_update(
     let _update = lock_installation(&plan.target_exe)?;
     if !has_version(&plan.target_exe, &plan.current_version).await {
         return Err(AppError::other(
-            "The installed astr changed or cannot be verified. Run `astr update` again.",
+            "The installed astr changed or cannot be verified. Run `astr self-update` again.",
         ));
     }
     result.daemon_was_running = FileLock::is_held(paths, "daemon")?;

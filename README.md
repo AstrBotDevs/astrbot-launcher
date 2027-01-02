@@ -31,13 +31,13 @@ astr --version
 astr run                 # 在前台运行，按 Ctrl+C 停止
 astr instance start      # 另一种运行方式，由后台 daemon 托管
 astr instance list
-astr update --check      # 仅检查独立 CLI 的更新
-astr update              # 验证签名并更新独立 CLI
+astr self-update --check      # 仅检查独立 CLI 的更新
+astr self-update              # 验证签名并更新独立 CLI
 ```
 
-独立 CLI 与 Launcher 默认共用 `~/.astrbot_launcher` 下的数据和同一个后台 daemon。Launcher 内置的 `astr` 由 Launcher 更新。独立版的 `astr update` 只替换当前 CLI，运行中的 daemon 和实例保持原状。若新版本的通信协议不兼容，自动升级会停止，请安排停机后从同一份 Release 手动更新 CLI 和正在使用的 Launcher。
+独立 CLI 与 Launcher 默认共用 `~/.astrbot_launcher` 下的数据和同一个后台 daemon。Launcher 内置的 `astr` 由 Launcher 更新。独立版的 `astr self-update` 只替换当前 CLI，运行中的 daemon 和实例保持原状。若新版本的通信协议不兼容，自动升级会停止，请安排停机后从同一份 Release 手动更新 CLI 和正在使用的 Launcher。
 
-可用 `astr update --version <版本号>` 切换到提供 `astr.json` 且协议兼容的指定版本。源码构建独立版时请使用 `cargo build --manifest-path src-tauri/Cargo.toml -p astr-cli --features self-update --release --locked`。
+可用 `astr self-update --version <版本号>` 切换到提供 `astr.json` 且协议兼容的指定版本。源码构建独立版时请使用 `cargo build --manifest-path src-tauri/Cargo.toml -p astr-cli --features self-update --release --locked`。
 
 ## 功能特性
 
