@@ -34,6 +34,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "externalBin": ["binaries/astr"],
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"

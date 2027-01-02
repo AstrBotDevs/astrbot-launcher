@@ -1,3 +1,5 @@
+import { BatchUpgradeModal } from './components/BatchUpgradeModal';
+import { useBatchUpgrade } from './hooks/useBatchUpgrade';
 import { BrowserRouter, Routes, Route, useNavigate, useLocation } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useMemo } from 'react';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
@@ -24,8 +26,14 @@ import {
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { TitleBar } from './components/TitleBar';
 import { PluginInstallRequest } from './components/PluginInstallRequest';
+import { LauncherImportNotice } from './components/LauncherImportNotice';
 import { AntdStaticProvider, message } from './antdStatic';
-import { useAppStore, useUpdateStore, initEventListeners, cleanupEventListeners } from './stores';
+import {
+  useUpdateStore,
+  initEventListeners,
+  cleanupEventListeners,
+  initWindowActivityListeners,
+} from './stores';
 import { useResolvedTheme } from './hooks';
 import type { DefaultCredentialsDetected } from './types';
 const Dashboard = lazy(() => import('./pages/Dashboard'));
@@ -112,12 +120,7 @@ function AppLayout() {
   const navigate = useNavigate();
   const location = useLocation();
   const { token } = theme.useToken();
-  const reloadSnapshot = useAppStore((s) => s.reloadSnapshot);
-  const hasUpdate = useUpdateStore((s) => s.hasUpdate);
-
-  useEffect(() => {
-    void reloadSnapshot();
-  }, [location.pathname, reloadSnapshot]);
+  const hasUpdate = useUpdateStore((s) => s.pendingUpdate !== null);
 
   const menuItems = useMemo(
     () => [
@@ -215,11 +218,12 @@ function AppLayout() {
 }
 
 function App({ isMacOS }: { isMacOS: boolean }) {
+  const batchOpen = useBatchUpgrade((s) => s.state !== null);
   const resolvedTheme = useResolvedTheme();
 
   useEffect(() => {
     void initEventListeners();
-    void useAppStore.getState().reloadSnapshot();
+    initWindowActivityListeners();
     void useUpdateStore.getState().checkForUpdate();
 
     const timer = setInterval(() => {
@@ -264,12 +268,17 @@ function App({ isMacOS }: { isMacOS: boolean }) {
     >
       <AntdApp message={{ top: titlebarOffset + 8 }} notification={{ top: titlebarOffset + 8 }}>
         <AntdStaticProvider />
-        <div style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}>
+        <BatchUpgradeModal />
+        <div
+          inert={batchOpen}
+          style={{ height: '100vh', display: 'flex', flexDirection: 'column' }}
+        >
           {!isMacOS && <TitleBar />}
           <div style={{ flex: 1, height: 0, minHeight: 0, overflow: 'hidden' }}>
             <BrowserRouter>
               <PluginInstallRequest />
               <DefaultCredentialsListener />
+              <LauncherImportNotice />
               <Suspense>
                 <Routes>
                   <Route path="/webui/:instanceId" element={<WebUIView />} />

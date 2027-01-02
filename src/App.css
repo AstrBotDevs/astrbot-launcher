@@ -8,7 +8,8 @@
   --app-titlebar-btn-active-bg: rgba(0, 0, 0, 0.1);
   --app-scrollbar-thumb: rgba(0, 0, 0, 0.15);
   --app-scrollbar-thumb-hover: rgba(0, 0, 0, 0.25);
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
   font-size: 14px;
   line-height: 1.5;
   color: var(--app-text);
@@ -97,7 +98,9 @@ body {
   align-items: center;
   justify-content: center;
   color: var(--app-text-secondary);
-  transition: background 0.15s, color 0.15s;
+  transition:
+    background 0.15s,
+    color 0.15s;
   outline: none;
 }
 

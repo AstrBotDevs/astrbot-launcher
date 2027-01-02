@@ -2,7 +2,7 @@ import { message } from '../antdStatic';
 import { ErrorCode, getErrorText } from '../constants/errorCodes';
 import type { AppError } from '../types';
 
-export type LockCheckFailureReason = 'check_failed' | 'locked';
+type LockCheckFailureReason = 'check_failed' | 'locked';
 
 export interface ProcessLockingErrorInfo {
   reason: LockCheckFailureReason;
@@ -59,7 +59,9 @@ export function parseProcessLockingError(error: unknown): ProcessLockingErrorInf
   return {
     reason,
     detail,
-    canContinue: reason === 'check_failed' && error.payload.can_continue === 'true',
+    // The check itself did not run, so the GUI may offer to continue at the
+    // user's risk. A completed check that found lockers never allows this.
+    canContinue: reason === 'check_failed',
     lockingProcesses: parseLockingProcesses(error.payload.locking_processes),
   };
 }

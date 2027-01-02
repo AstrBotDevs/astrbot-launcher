@@ -1,192 +1,93 @@
-import { useCallback, useRef, useState } from 'react';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { create } from 'zustand';
+import { setDeployment, useAppStore } from '../stores/useAppStore';
+import { invalidateResources, RESOURCE_KEYS } from '../queryClient';
 import { api } from '../api';
 import { message } from '../antdStatic';
-import { useAppStore } from '../stores';
-import { getErrorMessage, handleApiError, parseProcessLockingError } from '../utils';
-import type { DeployProgress, GitHubRelease, InstanceStatus } from '../types';
+import { getErrorMessage, parseProcessLockingError } from '../utils';
+import { enqueueInstall, enqueueUpgrade } from '../utils/opQueue';
+import type { InstanceStatus } from '../types';
 
-export interface LockCheckItem {
-  instance: InstanceStatus;
+type Target = Pick<InstanceStatus, 'id' | 'name' | 'version'>;
+
+interface LockCheckItem {
+  instance: Target;
   detail: string;
-  lockingProcesses: string[];
 }
 
 export interface BatchUpgradeState {
-  open: boolean;
-  phase: 'confirm' | 'lockCheck' | 'upgrading' | 'done' | 'error';
-  total: number;
-  currentIndex: number;
-  currentInstanceName: string;
-  step: string | null;
-  progress: number;
-  error: string | null;
+  instances: Target[];
+  latestVersion: string;
+  phase: 'confirm' | 'lockCheck' | 'downloading' | 'upgrading' | 'done' | 'error';
+  error?: string;
   lockCheckItems: LockCheckItem[];
+  outcomes: { instance: Target; error: string | null }[];
 }
 
-const INITIAL_STATE: BatchUpgradeState = {
-  open: false,
-  phase: 'confirm',
-  total: 0,
-  currentIndex: 0,
-  currentInstanceName: '',
-  step: null,
-  progress: 0,
-  error: null,
-  lockCheckItems: [],
-};
+export function batchRunning(phase: BatchUpgradeState['phase']) {
+  return phase === 'lockCheck' || phase === 'downloading' || phase === 'upgrading';
+}
 
-export function useBatchUpgrade(releases: GitHubRelease[]) {
-  const [state, setState] = useState<BatchUpgradeState>(INITIAL_STATE);
-  const unlistenRef = useRef<UnlistenFn | null>(null);
-  const instancesRef = useRef<InstanceStatus[]>([]);
-  const latestVersionRef = useRef<string | null>(null);
-  const currentInstanceIdRef = useRef<string | null>(null);
+interface BatchUpgradeStore {
+  state: BatchUpgradeState | null;
+  open: (instances: Target[], latestVersion: string) => void;
+  start: () => Promise<void>;
+  close: () => void;
+}
 
-  const cleanupListener = useCallback(() => {
-    if (unlistenRef.current) {
-      unlistenRef.current();
-      unlistenRef.current = null;
-    }
-  }, []);
-
-  const open = useCallback((instances: InstanceStatus[], latestVersion: string) => {
-    instancesRef.current = instances;
-    latestVersionRef.current = latestVersion;
-    currentInstanceIdRef.current = null;
+// Keep the blocking dialog mounted across route changes, including browser Back.
+export const useBatchUpgrade = create<BatchUpgradeStore>((set, get) => {
+  const setState = (state: BatchUpgradeState | null) => set({ state });
+  function open(instances: Target[], latestVersion: string) {
+    if (get().state) return;
+    if (!instances.length || !latestVersion) return;
     setState({
-      ...INITIAL_STATE,
-      open: true,
-      total: instances.length,
-      currentInstanceName: instances[0]?.name ?? '',
+      instances: instances.map(({ id, name, version }) => ({ id, name, version })),
+      latestVersion,
+      phase: 'confirm',
+      lockCheckItems: [],
+      outcomes: [],
     });
-  }, []);
+  }
 
-  const close = useCallback(() => {
-    cleanupListener();
-    setState((prev) => ({ ...prev, open: false }));
-  }, [cleanupListener]);
-
-  const resetAfterClose = useCallback(() => {
-    cleanupListener();
-    setState(INITIAL_STATE);
-  }, [cleanupListener]);
-
-  const runUpgrade = useCallback(
-    async (instances: InstanceStatus[]) => {
-      const latestVersion = latestVersionRef.current;
-      if (!latestVersion || instances.length === 0) {
-        return;
-      }
-
-      setState((prev) => ({
-        ...prev,
-        phase: 'upgrading',
-        currentIndex: 0,
-        currentInstanceName: instances[0]?.name ?? '',
-        step: null,
-        progress: 0,
-        error: null,
-        lockCheckItems: [],
-      }));
-
-      try {
-        unlistenRef.current = await listen<DeployProgress>('deploy-progress', (event) => {
-          const { instance_id, step, progress } = event.payload;
-          const currentId = currentInstanceIdRef.current;
-          if (currentId && instance_id !== currentId) {
-            return;
-          }
-          setState((prev) => ({
-            ...prev,
-            step,
-            progress,
-          }));
-        });
-
-        const { versions } = useAppStore.getState();
-        if (!versions.some((v) => v.version === latestVersion)) {
-          const release = releases.find((r) => r.tag_name === latestVersion);
-          if (!release) {
-            throw new Error(`版本 ${latestVersion} 不存在`);
-          }
-
-          setState((prev) => ({
-            ...prev,
-            currentInstanceName: '下载版本',
-            step: null,
-            progress: 0,
-          }));
-          currentInstanceIdRef.current = null;
-          await api.installVersion(release);
-        }
-
-        for (let i = 0; i < instances.length; i++) {
-          const instance = instances[i];
-          currentInstanceIdRef.current = instance.id;
-          setState((prev) => ({
-            ...prev,
-            currentIndex: i,
-            currentInstanceName: instance.name,
-            step: null,
-            progress: 0,
-          }));
-
-          await api.updateInstance(
-            instance.id,
-            instance.name,
-            latestVersion,
-            instance.configured_host,
-            instance.configured_port,
-            instance.check_update_enabled
-          );
-        }
-
-        currentInstanceIdRef.current = null;
-        setState((prev) => ({
-          ...prev,
-          phase: 'done',
-          currentIndex: instances.length,
-          currentInstanceName: '',
-          step: 'done',
-          progress: 100,
-        }));
-        message.success('批量更新完成');
-      } catch (error) {
-        handleApiError(error);
-        setState((prev) => ({
-          ...prev,
-          phase: 'error',
-          error: getErrorMessage(error) || '更新过程中出现错误，请查看日志',
-        }));
-      } finally {
-        cleanupListener();
-      }
-    },
-    [releases, cleanupListener]
-  );
-
-  const start = useCallback(async () => {
-    const instances = instancesRef.current;
-    if (instances.length === 0) {
+  async function start() {
+    const { state } = get();
+    if (!state || state.phase !== 'confirm') return;
+    const { instances } = state;
+    if (instances.some(({ id }) => useAppStore.getState().deployments.has(id))) {
+      message.warning('有实例正在部署，请稍后重试');
       return;
     }
-
-    setState((prev) => ({
-      ...prev,
-      phase: 'lockCheck',
-      currentInstanceName: '检查文件锁',
-      step: null,
-      progress: 0,
-      error: null,
-      lockCheckItems: [],
-    }));
-
-    const lockCheckItems: LockCheckItem[] = [];
+    setState({ ...state, phase: 'lockCheck' });
+    const outcomes: BatchUpgradeState['outcomes'] = [];
+    for (const { id } of instances) setDeployment(id, '等待更新');
+    let result: BatchUpgradeState;
     try {
+      result = await runBatch(state, outcomes);
+    } catch (error) {
+      result = { ...state, phase: 'error', error: getErrorMessage(error) || '更新失败', outcomes };
+    } finally {
+      for (const { id } of instances.slice(outcomes.length)) setDeployment(id);
+      void invalidateResources([
+        RESOURCE_KEYS.instances,
+        RESOURCE_KEYS.versions,
+        RESOURCE_KEYS.backups,
+      ]);
+    }
+    setState(result);
+  }
+
+  async function runBatch(
+    state: BatchUpgradeState,
+    outcomes: BatchUpgradeState['outcomes']
+  ): Promise<BatchUpgradeState> {
+    const { instances, latestVersion } = state;
+    if (!state.lockCheckItems.length) {
+      const lockCheckItems: LockCheckItem[] = [];
       for (const instance of instances) {
         try {
+          setDeployment(instance.id, '检查文件锁');
           await api.checkLock({ target: 'instance_upgrade', instanceId: instance.id });
+          setDeployment(instance.id, '等待更新');
         } catch (error) {
           const lockError = parseProcessLockingError(error);
           if (!lockError) {
@@ -195,44 +96,50 @@ export function useBatchUpgrade(releases: GitHubRelease[]) {
           if (!lockError.canContinue) {
             throw new Error(`实例 ${instance.name} 被锁定：${lockError.detail}`);
           }
-          lockCheckItems.push({
-            instance,
-            detail: lockError.detail,
-            lockingProcesses: lockError.lockingProcesses,
-          });
+          // Only reachable when the check itself failed (`canContinue`); a
+          // completed check that found lockers throws above, so no process
+          // list exists to carry here.
+          lockCheckItems.push({ instance, detail: lockError.detail });
         }
       }
 
       if (lockCheckItems.length > 0) {
-        setState((prev) => ({
-          ...prev,
-          phase: 'confirm',
-          lockCheckItems,
-        }));
-        return;
+        return { ...state, lockCheckItems };
       }
-
-      await runUpgrade(instances);
-    } catch (error) {
-      handleApiError(error);
-      setState((prev) => ({
-        ...prev,
-        phase: 'error',
-        error: getErrorMessage(error) || '检查文件锁失败',
-      }));
     }
-  }, [runUpgrade]);
 
-  const continueAfterLockCheck = useCallback(() => {
-    void runUpgrade(instancesRef.current);
-  }, [runUpgrade]);
+    const batch = { ...state, lockCheckItems: [] };
+    setState({ ...batch, phase: 'downloading' });
+    const versions = await api.listVersions();
+    if (!versions.includes(latestVersion)) {
+      for (const { id } of instances) setDeployment(id, '下载版本');
+      await enqueueInstall(latestVersion, () => api.installVersion(latestVersion));
+    }
+    for (const { id } of instances) setDeployment(id, '等待更新');
+    for (const instance of instances) {
+      setState({ ...batch, phase: 'upgrading', outcomes: [...outcomes] });
+      try {
+        await enqueueUpgrade(instance.id, () => {
+          setDeployment(instance.id, '正在升级');
+          return api.updateInstance(instance.id, { version: latestVersion });
+        });
+        outcomes.push({ instance, error: null });
+      } catch (error) {
+        outcomes.push({ instance, error: getErrorMessage(error) || '更新失败' });
+      } finally {
+        setDeployment(instance.id);
+      }
+    }
+    return { ...batch, phase: 'done', outcomes };
+  }
 
   return {
-    state,
+    state: null,
     open,
     start,
-    continueAfterLockCheck,
-    close,
-    resetAfterClose,
+    close() {
+      const { state } = get();
+      if (state && !batchRunning(state.phase)) setState(null);
+    },
   };
-}
+});

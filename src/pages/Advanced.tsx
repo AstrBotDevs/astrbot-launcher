@@ -1,9 +1,12 @@
+import { withDeployment } from '../stores/useAppStore';
 import { useState, useEffect } from 'react';
 import { enable, disable, isEnabled } from '@tauri-apps/plugin-autostart';
 import { api } from '../api';
 import { message } from '../antdStatic';
 import { useAppStore } from '../stores';
 import { SKIP_OPERATION, useOperationRunner } from '../hooks/useOperationRunner';
+import { useComponents, useConfig, useDataDir, useInstances } from '../hooks/useResources';
+import { invalidateLauncherState, queryClient, RESOURCE_KEYS } from '../queryClient';
 import { findLatestOrSkip } from '../hooks/operationGuards';
 import { useLockCheckModal } from '../hooks/useLockCheckModal';
 import { ConfirmModal } from '../components/ConfirmModal';
@@ -16,6 +19,7 @@ import { RepairInstanceModal } from '../components/advanced/RepairInstanceModal'
 import { SourceSettingsCard } from '../components/advanced/SourceSettingsCard';
 import { TroubleshootingCard } from '../components/advanced/TroubleshootingCard';
 import { PageHeader } from '../components/PageHeader';
+import { QueryStateAlert } from '../components/QueryStateAlert';
 import { handleApiError } from '../utils';
 import { OPERATION_KEYS } from '../constants';
 import type { DataDirChangeResult, RepairPreserveScope, ThemePreference } from '../types';
@@ -31,10 +35,9 @@ import {
 type ConfirmModalType =
   'clearData' | 'clearVenv' | 'clearPycache' | 'clearUvCache' | 'rebuildManifest' | null;
 type SaveSettingOptions = {
-  key: string;
+  key?: string;
   save: () => Promise<void>;
   successMessage: string;
-  reloadBefore?: boolean;
 };
 type SourceSettingType = 'githubProxy' | 'pypiMirror' | 'nodejsMirror' | 'npmRegistry';
 type ClearInstanceOptions = {
@@ -53,7 +56,6 @@ type SourceSettingConfig = {
   isDirty: boolean;
   save: (value: string) => Promise<void>;
   successMessage: string;
-  reloadBefore?: boolean;
 };
 type ClearActionType = 'clearData' | 'clearVenv' | 'clearPycache';
 type LockCheckRetryPayload = {
@@ -62,14 +64,22 @@ type LockCheckRetryPayload = {
 };
 
 export default function Advanced() {
-  const instances = useAppStore((s) => s.instances);
-  const config = useAppStore((s) => s.config);
-  const components = useAppStore((s) => s.components);
-  const loading = useAppStore((s) => s.loading);
-  const dataDir = useAppStore((s) => s.dataDir);
-  const reloadSnapshot = useAppStore((s) => s.reloadSnapshot);
-  const rebuildSnapshotFromDisk = useAppStore((s) => s.rebuildSnapshotFromDisk);
-  const setThemePreference = useAppStore((s) => s.setThemePreference);
+  const {
+    data: instances = [],
+    isError: instancesError,
+    isLoading: instancesLoading,
+    refetch: refetchInstances,
+  } = useInstances();
+  const {
+    data: config,
+    isFetching: configFetching,
+    isError: configError,
+    isLoading: configLoading,
+    refetch: refetchConfig,
+  } = useConfig();
+  const { data: componentsSnapshot } = useComponents();
+  const components = componentsSnapshot?.components ?? [];
+  const { data: dataDir } = useDataDir();
   const operations = useAppStore((s) => s.operations);
   const { runOperation } = useOperationRunner();
 
@@ -82,11 +92,11 @@ export default function Advanced() {
   const [pypiMirror, setPypiMirror] = useState('');
   const [nodejsMirror, setNodejsMirror] = useState('');
   const [npmRegistry, setNpmRegistry] = useState('');
-  const proxySaving = operations[OPERATION_KEYS.advancedSaveProxy] || false;
-  const githubSaving = operations[OPERATION_KEYS.advancedSaveGithubProxy] || false;
-  const pypiSaving = operations[OPERATION_KEYS.advancedSavePypiMirror] || false;
-  const nodejsMirrorSaving = operations[OPERATION_KEYS.advancedSaveNodejsMirror] || false;
-  const npmRegistrySaving = operations[OPERATION_KEYS.advancedSaveNpmRegistry] || false;
+  const proxySaving = Boolean(operations[OPERATION_KEYS.advancedSaveProxy]);
+  const githubSaving = Boolean(operations[OPERATION_KEYS.advancedSaveGithubProxy]);
+  const pypiSaving = Boolean(operations[OPERATION_KEYS.advancedSavePypiMirror]);
+  const nodejsMirrorSaving = Boolean(operations[OPERATION_KEYS.advancedSaveNodejsMirror]);
+  const npmRegistrySaving = Boolean(operations[OPERATION_KEYS.advancedSaveNpmRegistry]);
   const [initialized, setInitialized] = useState(false);
 
   // Selected values
@@ -165,7 +175,6 @@ export default function Advanced() {
 
   const handleCloseToTrayChange = async (value: string) => {
     await handleSaveSetting({
-      key: OPERATION_KEYS.advancedSaveCloseToTray,
       save: () => api.saveCloseToTray(value === 'tray'),
       successMessage: '设置已保存',
     });
@@ -173,7 +182,6 @@ export default function Advanced() {
 
   const handleCheckInstanceUpdateChange = async (checked: boolean) => {
     await handleSaveSetting({
-      key: OPERATION_KEYS.advancedSaveCheckInstanceUpdate,
       save: () => api.saveCheckInstanceUpdate(checked),
       successMessage: '设置已保存',
     });
@@ -181,7 +189,6 @@ export default function Advanced() {
 
   const handlePersistInstanceStateChange = async (checked: boolean) => {
     await handleSaveSetting({
-      key: OPERATION_KEYS.advancedSavePersistInstanceState,
       save: () => api.savePersistInstanceState(checked),
       successMessage: '设置已保存',
     });
@@ -205,8 +212,7 @@ export default function Advanced() {
 
   const handleAutostartChange = async (checked: boolean) => {
     await runOperation({
-      key: OPERATION_KEYS.advancedSaveAutostart,
-      reloadAfter: false,
+      invalidate: [],
       task: async () => {
         if (checked) {
           await enable();
@@ -234,15 +240,10 @@ export default function Advanced() {
     });
   };
 
-  const handleSaveSetting = async ({
-    key,
-    save,
-    successMessage,
-    reloadBefore = false,
-  }: SaveSettingOptions) => {
+  const handleSaveSetting = async ({ key, save, successMessage }: SaveSettingOptions) => {
     await runOperation({
       key,
-      reloadBefore,
+      invalidate: [RESOURCE_KEYS.config],
       task: save,
       onSuccess: () => {
         message.success(successMessage);
@@ -258,7 +259,6 @@ export default function Advanced() {
       isDirty: githubProxyDirty,
       save: api.saveGithubProxy,
       successMessage: 'GitHub 代理已保存',
-      reloadBefore: true,
     },
     pypiMirror: {
       key: OPERATION_KEYS.advancedSavePypiMirror,
@@ -267,7 +267,6 @@ export default function Advanced() {
       isDirty: pypiMirrorDirty,
       save: api.savePypiMirror,
       successMessage: 'PyPI 镜像源已保存',
-      reloadBefore: true,
     },
     nodejsMirror: {
       key: OPERATION_KEYS.advancedSaveNodejsMirror,
@@ -299,7 +298,6 @@ export default function Advanced() {
       key: setting.key,
       save: () => setting.save(setting.normalizedValue),
       successMessage: setting.successMessage,
-      reloadBefore: setting.reloadBefore,
     });
   };
 
@@ -320,22 +318,20 @@ export default function Advanced() {
           proxyPassword: proxyNormalized.password,
         }),
       successMessage: '代理已保存',
-      reloadBefore: true,
     });
   };
 
-  const handleUseUvForDepsChange = async (checked: boolean) => {
-    const key = OPERATION_KEYS.advancedSaveUseUvForDeps;
+  const handleDaemonAutostartChange = async (checked: boolean) => {
     await runOperation({
-      key,
-      reloadBefore: true,
-      task: () => api.saveUseUvForDeps(checked),
+      key: OPERATION_KEYS.advancedSaveDaemonAutostart,
+      invalidate: [RESOURCE_KEYS.config],
+      task: () => api.setDaemonAutostart(checked),
       onSuccess: () => {
         message.success('设置已保存');
       },
       onError: async (error) => {
         handleApiError(error);
-        await reloadSnapshot();
+        await queryClient.invalidateQueries({ queryKey: RESOURCE_KEYS.config });
       },
     });
   };
@@ -345,7 +341,6 @@ export default function Advanced() {
       key: OPERATION_KEYS.advancedSaveMainlandAcceleration,
       save: () => api.saveMainlandAcceleration(checked),
       successMessage: '设置已保存',
-      reloadBefore: true,
     });
   };
 
@@ -360,10 +355,9 @@ export default function Advanced() {
   const handleThemePreferenceChange = async (value: ThemePreference) => {
     await runOperation({
       key: OPERATION_KEYS.advancedSaveThemePreference,
-      reloadAfter: false,
+      invalidate: [RESOURCE_KEYS.config],
       task: () => api.saveThemePreference(value),
       onSuccess: () => {
-        setThemePreference(value);
         message.success('设置已保存');
       },
     });
@@ -372,7 +366,7 @@ export default function Advanced() {
   const handleSetDataDir = async (newDir: string) => {
     await runOperation({
       key: OPERATION_KEYS.advancedSetDataDir,
-      reloadAfter: false,
+      invalidate: [],
       task: () => api.setDataDir(newDir),
       onSuccess: (result) => {
         setPendingDataDirChange(result);
@@ -397,9 +391,9 @@ export default function Advanced() {
     const key = operationKey(selectedId);
     await runOperation({
       key,
-      reloadBefore: true,
+      invalidate: [RESOURCE_KEYS.instances],
       task: async () => {
-        const { instances: latestInstances } = useAppStore.getState();
+        const latestInstances = await api.listInstanceRows();
         const latestInstance = findLatestOrSkip(
           latestInstances,
           (i) => i.id === selectedId,
@@ -495,7 +489,7 @@ export default function Advanced() {
   const handleClearUvCache = async () => {
     await runOperation({
       key: OPERATION_KEYS.advancedClearUvCache,
-      reloadAfter: false,
+      invalidate: [],
       task: api.clearUvCache,
       onSuccess: () => {
         message.success('uv 缓存已清空');
@@ -507,18 +501,15 @@ export default function Advanced() {
   const handleRebuildInstanceManifest = async () => {
     await runOperation({
       key: OPERATION_KEYS.advancedRebuildInstanceManifest,
-      reloadBefore: true,
-      reloadAfter: false,
+      invalidate: [RESOURCE_KEYS.instances, RESOURCE_KEYS.versions],
       task: async () => {
-        const { instances: latestInstances } = useAppStore.getState();
+        const latestInstances = await api.listInstanceRows();
         if (latestInstances.some((i) => i.state !== 'stopped')) {
           message.warning('请先停止所有实例再重建实例清单');
           return SKIP_OPERATION;
         }
 
-        const result = await api.rebuildInstanceManifest();
-        await reloadSnapshot({ throwOnError: true });
-        return result;
+        return await api.rebuildInstanceManifest();
       },
       onSuccess: (result) => {
         message.success(`实例清单已重建：${result.instances} 个实例，${result.versions} 个版本`);
@@ -533,10 +524,9 @@ export default function Advanced() {
     const instanceId = selectedRepairInstance;
     await runOperation({
       key: OPERATION_KEYS.advancedRepairInstance(instanceId),
-      reloadBefore: true,
-      reloadAfter: false,
+      invalidate: [RESOURCE_KEYS.instances],
       task: async () => {
-        const { instances: latestInstances } = useAppStore.getState();
+        const latestInstances = await api.listInstanceRows();
         const latestInstance = findLatestOrSkip(
           latestInstances,
           (i) => i.id === instanceId,
@@ -553,14 +543,15 @@ export default function Advanced() {
           return SKIP_OPERATION;
         }
 
-        await api.repairInstance(instanceId, repairPreserveScope);
+        setRepairModalOpen(false);
+        setSelectedRepairInstance(null);
+        setRepairPreserveScope('data_directory');
+        await withDeployment(instanceId, '修复实例', () =>
+          api.repairInstance(instanceId, repairPreserveScope)
+        );
       },
       onSuccess: () => {
         message.success('实例修复完成');
-        setSelectedRepairInstance(null);
-        setRepairPreserveScope('data_directory');
-        setRepairModalOpen(false);
-        void reloadSnapshot({ throwOnError: true });
       },
     });
   };
@@ -574,36 +565,41 @@ export default function Advanced() {
     .map((i) => ({ label: i.name, value: i.id }));
   const runningInstances = instances.filter((i) => i.state !== 'stopped');
   const uvInstalled = components.some((c) => c.id === 'uv' && c.installed);
-  const clearUvCacheLoading = operations[OPERATION_KEYS.advancedClearUvCache] || false;
-  const useUvSaving = operations[OPERATION_KEYS.advancedSaveUseUvForDeps] || false;
-  const mainlandAccelerationSaving =
-    operations[OPERATION_KEYS.advancedSaveMainlandAcceleration] || false;
+  const clearUvCacheLoading = Boolean(operations[OPERATION_KEYS.advancedClearUvCache]);
+  const daemonAutostartSaving = Boolean(operations[OPERATION_KEYS.advancedSaveDaemonAutostart]);
+  const mainlandAccelerationSaving = Boolean(
+    operations[OPERATION_KEYS.advancedSaveMainlandAcceleration]
+  );
   const mainlandAccelerationEnabled = config?.mainland_acceleration ?? false;
   const clearDataLoading = selectedDataInstance
-    ? operations[OPERATION_KEYS.advancedClearData(selectedDataInstance)] || false
+    ? Boolean(operations[OPERATION_KEYS.advancedClearData(selectedDataInstance)])
     : false;
   const clearVenvLoading = selectedVenvInstance
-    ? operations[OPERATION_KEYS.advancedClearVenv(selectedVenvInstance)] || false
+    ? Boolean(operations[OPERATION_KEYS.advancedClearVenv(selectedVenvInstance)])
     : false;
   const clearPycacheLoading = selectedPycacheInstance
-    ? operations[OPERATION_KEYS.advancedClearPycache(selectedPycacheInstance)] || false
+    ? Boolean(operations[OPERATION_KEYS.advancedClearPycache(selectedPycacheInstance)])
     : false;
   const repairInstanceLoading = selectedRepairInstance
-    ? operations[OPERATION_KEYS.advancedRepairInstance(selectedRepairInstance)] || false
+    ? Boolean(operations[OPERATION_KEYS.advancedRepairInstance(selectedRepairInstance)])
     : false;
-  const ignoreExternalPathSaving =
-    operations[OPERATION_KEYS.advancedSaveIgnoreExternalPath] || false;
-  const rebuildManifestLoading =
-    operations[OPERATION_KEYS.advancedRebuildInstanceManifest] || false;
-  const lockCheckExtensionWhitelistSaving =
-    operations[OPERATION_KEYS.advancedSaveLockCheckExtensionWhitelist] || false;
-  const themePreferenceSaving = operations[OPERATION_KEYS.advancedSaveThemePreference] || false;
-  const dataDirSaving = operations[OPERATION_KEYS.advancedSetDataDir] || false;
-  const autostartMinimizeToTraySaving =
-    operations[OPERATION_KEYS.advancedSaveAutostartMinimizeToTray] || false;
+  const ignoreExternalPathSaving = Boolean(
+    operations[OPERATION_KEYS.advancedSaveIgnoreExternalPath]
+  );
+  const rebuildManifestLoading = Boolean(
+    operations[OPERATION_KEYS.advancedRebuildInstanceManifest]
+  );
+  const lockCheckExtensionWhitelistSaving = Boolean(
+    operations[OPERATION_KEYS.advancedSaveLockCheckExtensionWhitelist]
+  );
+  const themePreferenceSaving = Boolean(operations[OPERATION_KEYS.advancedSaveThemePreference]);
+  const dataDirSaving = Boolean(operations[OPERATION_KEYS.advancedSetDataDir]);
+  const autostartMinimizeToTraySaving = Boolean(
+    operations[OPERATION_KEYS.advancedSaveAutostartMinimizeToTray]
+  );
   const lockCheckModalLoading =
     lockCheckModal?.mode === 'checkFailed'
-      ? operations[lockCheckModal.payload.operationKey] || false
+      ? Boolean(operations[lockCheckModal.payload.operationKey])
       : false;
 
   const getConfirmLoading = () => {
@@ -672,15 +668,29 @@ export default function Advanced() {
     <>
       <PageHeader
         title="高级设置"
-        onRefresh={() => rebuildSnapshotFromDisk()}
-        refreshLoading={loading}
+        onRefresh={() => invalidateLauncherState()}
+        refreshLoading={configFetching}
+      />
+
+      <QueryStateAlert
+        isError={configError}
+        isLoading={configLoading}
+        hasData={config != null}
+        label="配置"
+        onRetry={() => refetchConfig()}
+      />
+      <QueryStateAlert
+        isError={instancesError}
+        isLoading={instancesLoading}
+        hasData={instances.length > 0}
+        label="实例状态"
+        onRetry={() => refetchInstances()}
       />
 
       <GeneralSettingsCard
-        config={config}
+        config={config ?? null}
         autostart={autostart}
-        uvInstalled={uvInstalled}
-        useUvSaving={useUvSaving}
+        daemonAutostartSaving={daemonAutostartSaving}
         mainlandAccelerationSaving={mainlandAccelerationSaving}
         lockCheckExtensionWhitelistSaving={lockCheckExtensionWhitelistSaving}
         themePreferenceSaving={themePreferenceSaving}
@@ -690,14 +700,14 @@ export default function Advanced() {
         onPersistInstanceStateChange={handlePersistInstanceStateChange}
         onAutostartChange={handleAutostartChange}
         onAutostartMinimizeToTrayChange={handleAutostartMinimizeToTrayChange}
-        onUseUvForDepsChange={handleUseUvForDepsChange}
+        onDaemonAutostartChange={handleDaemonAutostartChange}
         onMainlandAccelerationChange={handleMainlandAccelerationChange}
         onLockCheckExtensionWhitelistChange={handleLockCheckExtensionWhitelistChange}
         onThemePreferenceChange={handleThemePreferenceChange}
       />
 
       <DataDirSettingsCard
-        dataDir={dataDir}
+        dataDir={dataDir ?? null}
         saving={dataDirSaving}
         onSetDataDir={handleSetDataDir}
       />
@@ -747,10 +757,10 @@ export default function Advanced() {
       />
 
       <TroubleshootingCard
-        useShortInstanceId={config?.use_short_instance_id ?? false}
-        useShortInstanceIdSaving={
-          operations[OPERATION_KEYS.advancedSaveUseShortInstanceId] || false
-        }
+        useShortInstanceId={config?.use_short_instance_id ?? true}
+        useShortInstanceIdSaving={Boolean(
+          operations[OPERATION_KEYS.advancedSaveUseShortInstanceId]
+        )}
         onUseShortInstanceIdChange={handleUseShortInstanceIdChange}
         uvInstalled={uvInstalled}
         clearUvCacheLoading={clearUvCacheLoading}

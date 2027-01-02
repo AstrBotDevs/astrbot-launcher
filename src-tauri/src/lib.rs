@@ -1,43 +1,26 @@
-mod archive;
-mod backup;
 mod commands;
-mod component;
-mod config;
-mod download;
+mod desktop_prefs;
 mod error;
-mod github;
+mod events;
 mod install_link;
-mod instance;
+mod log_follower;
 #[cfg(target_os = "macos")]
 mod macos_window;
-mod migration;
-mod network_config;
-mod platform;
-mod process;
 mod setup;
+mod state;
 mod tray;
-mod utils;
-mod validation;
 mod webui_bridge;
 
-use std::sync::RwLock;
-use std::time::Duration;
-
-use reqwest::Client;
 use tauri::Manager as _;
-use tauri_plugin_log::{fern, Target, TargetKind};
+use tauri_plugin_log::{Target, TargetKind, fern};
 
-use commands::AppState;
-use config::{load_config, with_manifest_mut};
 pub use error::{AppError, ErrorKind, Result};
-use process::ProcessManager;
-use utils::log_bus::LogEntry;
 
 pub(crate) const MIN_WINDOW_WIDTH: u32 = 1000;
 pub(crate) const MIN_WINDOW_HEIGHT: u32 = 680;
 
 fn validate_window_state() {
-    let state_path = match utils::paths::launcher_config_dir() {
+    let state_path = match state::launcher_config_dir() {
         Some(d) => d.join(".window-state.json"),
         None => return,
     };
@@ -55,24 +38,22 @@ fn validate_window_state() {
     let mut modified = false;
 
     if let Some(main) = value.get_mut("main") {
-        if let Some(width) = main.get("width").and_then(|v| v.as_u64()) {
-            if width < MIN_WINDOW_WIDTH as u64 {
-                main["width"] = serde_json::json!(MIN_WINDOW_WIDTH);
-                modified = true;
-            }
+        if let Some(width) = main.get("width").and_then(|v| v.as_u64())
+            && width < MIN_WINDOW_WIDTH as u64
+        {
+            main["width"] = serde_json::json!(MIN_WINDOW_WIDTH);
+            modified = true;
         }
-        if let Some(height) = main.get("height").and_then(|v| v.as_u64()) {
-            if height < MIN_WINDOW_HEIGHT as u64 {
-                main["height"] = serde_json::json!(MIN_WINDOW_HEIGHT);
-                modified = true;
-            }
+        if let Some(height) = main.get("height").and_then(|v| v.as_u64())
+            && height < MIN_WINDOW_HEIGHT as u64
+        {
+            main["height"] = serde_json::json!(MIN_WINDOW_HEIGHT);
+            modified = true;
         }
     }
 
-    if modified {
-        if let Ok(json) = serde_json::to_string_pretty(&value) {
-            let _ = std::fs::write(&state_path, json);
-        }
+    if modified && let Ok(json) = serde_json::to_string_pretty(&value) {
+        let _ = std::fs::write(&state_path, json);
     }
 }
 
@@ -129,33 +110,65 @@ fn recreate_main_window(app_handle: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+fn init_app_state(app_handle: &tauri::AppHandle) -> Result<state::AppState> {
+    let data_dir = state::resolve_data_dir()?;
+    let paths = astr_cli_lib::paths::Paths::new(data_dir.clone())?;
+    // Migrate any legacy v0.3.x launcher data strictly BEFORE creating dirs,
+    // building an AppContext, or spawning the daemon.
+    let report = astr_cli_lib::migration::import_launcher_data(&paths)?;
+    // The report is a one-time notice: it pops on the launch that performed
+    // the import (or hit a failure). Later launches must not re-open it.
+    let notify = match report.status {
+        astr_cli_lib::migration::ImportStatus::Imported
+        | astr_cli_lib::migration::ImportStatus::Failed => Some(report),
+        astr_cli_lib::migration::ImportStatus::AlreadyImported => None,
+    };
+    let ctx = state::build_app_context(app_handle, &data_dir)?;
+    Ok(state::AppState::new(ctx, notify))
+}
+
+#[tauri::command]
+fn take_launcher_import_report(
+    state: tauri::State<'_, state::AppState>,
+) -> Option<astr_cli_lib::migration::LauncherImportReport> {
+    state
+        .import_report
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
 #[allow(clippy::expect_used)]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // SAFETY: these variables must be set before WebKitGTK/GDK initialize, and
+    // `run()` executes on the main thread before the Tauri runtime spawns any
+    // worker threads, so no other thread can observe or race the mutation.
     #[cfg(target_os = "linux")]
-    {
+    unsafe {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
         std::env::set_var("GDK_BACKEND", "x11");
     }
 
-    utils::paths::ensure_data_dirs().expect("Failed to create data directories");
-    migration::run_startup_migrations();
-    github::init_releases_cache();
+    #[cfg(target_os = "windows")]
+    {
+        // Ensure any autostart helper console window is hidden before setup.
+        astr_cli_lib::daemon::autostart::hide_console_window();
+    }
+
     validate_window_state();
 
-    let dispatch_sender = utils::log_bus::init_log_channel();
     let dispatch = tauri_plugin_log::fern::Dispatch::new().chain(
-        tauri_plugin_log::fern::Output::call(move |record| {
-            let _ = dispatch_sender.send(LogEntry {
-                source: "system".to_string(),
-                level: record.level().to_string().to_lowercase(),
-                message: record.args().to_string(),
-                timestamp: chrono::Local::now().to_rfc3339(),
-            });
+        tauri_plugin_log::fern::Output::call(|record| {
+            setup::push_system_log(
+                &record.level().to_string().to_lowercase(),
+                record.args().to_string(),
+            );
         }),
     );
 
     tauri::Builder::default()
+        .manage(install_link::InstallLinkState::default())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_or_recreate_main_window(app);
         }))
@@ -172,6 +185,9 @@ pub fn run() {
             tauri_plugin_log::Builder::new()
                 .targets([
                     Target::new(TargetKind::Stdout),
+                    Target::new(TargetKind::LogDir {
+                        file_name: Some("astrbot-launcher".to_string()),
+                    }),
                     Target::new(TargetKind::Dispatch(dispatch)),
                 ])
                 .level(log::LevelFilter::Debug)
@@ -181,28 +197,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(webui_bridge::init())
         .plugin(tauri_plugin_dialog::init())
-        .manage({
-            let startup_client = (|| {
-                let config = load_config()?;
-                network_config::build_http_client_from_config(config.as_ref())
-            })()
-            .unwrap_or_else(|e| {
-                log::warn!(
-                    "Failed to initialize HTTP client with proxy settings, falling back to default client: {}",
-                    e
-                );
-                Client::builder()
-                    .timeout(Duration::from_secs(30))
-                    .build()
-                    .expect("Failed to create fallback HTTP client")
-            });
-            AppState {
-                client: RwLock::new(startup_client),
-                process_manager: ProcessManager::new(),
-            }
+        .setup(|app| {
+            let app_state = init_app_state(app.handle()).map_err(|e| {
+                let msg = format!("Failed to initialize application state: {e}");
+                log::error!("{msg}");
+                Box::<dyn std::error::Error>::from(msg)
+            })?;
+            app.manage(app_state);
+            setup::on_setup(app)
         })
-        .manage(install_link::InstallLinkState::default())
-        .setup(|app| setup::on_setup(app))
         .on_window_event(|window, event| {
             #[cfg(target_os = "macos")]
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
@@ -210,7 +213,11 @@ pub fn run() {
             }
 
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if load_config().map(|c| c.close_to_tray).unwrap_or(true) {
+                let close_to_tray = window
+                    .app_handle()
+                    .try_state::<state::AppState>()
+                    .is_none_or(|s| s.close_to_tray());
+                if close_to_tray {
                     api.prevent_close();
                     #[cfg(target_os = "macos")]
                     if window.label() == "main" {
@@ -223,61 +230,71 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             install_link::take_plugin_install_request,
-            commands::get_app_snapshot,
-            commands::rebuild_app_snapshot,
+            take_launcher_import_report,
+            // Per-resource queries
+            commands::instance_cmds::list_instances,
+            commands::version_cmds::list_versions,
+            commands::backup_cmds::list_backups,
+            commands::component_cmds::get_components,
+            commands::get_config,
+            commands::get_data_dir,
             // Config
-            commands::save_github_proxy,
-            commands::save_proxy,
-            commands::save_pypi_mirror,
-            commands::save_nodejs_mirror,
-            commands::save_npm_registry,
-            commands::save_use_uv_for_deps,
-            commands::save_close_to_tray,
-            commands::save_autostart_minimize_to_tray,
-            commands::compare_versions,
-            commands::save_check_instance_update,
-            commands::save_persist_instance_state,
-            commands::save_ignore_external_path,
-            commands::save_use_short_instance_id,
-            commands::save_lock_check_extension_whitelist,
-            commands::save_theme_preference,
-            commands::save_mainland_acceleration,
-            commands::is_macos,
+            commands::config_cmds::save_github_proxy,
+            commands::config_cmds::save_proxy,
+            commands::config_cmds::save_pypi_mirror,
+            commands::config_cmds::save_nodejs_mirror,
+            commands::config_cmds::save_npm_registry,
+            commands::config_cmds::save_close_to_tray,
+            commands::config_cmds::save_autostart_minimize_to_tray,
+            commands::config_cmds::save_check_instance_update,
+            commands::config_cmds::save_persist_instance_state,
+            commands::config_cmds::save_ignore_external_path,
+            commands::config_cmds::save_use_short_instance_id,
+            commands::config_cmds::save_lock_check_extension_whitelist,
+            commands::config_cmds::save_theme_preference,
+            commands::config_cmds::save_mainland_acceleration,
+            commands::config_cmds::is_macos,
+            commands::config_cmds::set_daemon_autostart,
             // Data Directory
-            commands::set_data_dir,
-            commands::open_folder,
+            commands::config_cmds::set_data_dir,
+            commands::config_cmds::open_folder,
+            commands::config_cmds::request_app_exit,
+            commands::config_cmds::prepare_for_update,
+            commands::version_cmds::compare_versions,
+            commands::config_cmds::recover_daemon_after_update,
             // Components
-            commands::install_component,
-            commands::reinstall_component,
-            commands::uninstall_component,
+            commands::component_cmds::install_component,
+            commands::component_cmds::reinstall_component,
+            commands::component_cmds::uninstall_component,
             // GitHub
-            commands::fetch_releases,
-            commands::fetch_launcher_release_notes,
+            commands::version_cmds::fetch_releases,
+            commands::version_cmds::fetch_launcher_release_notes,
             // Version Management
-            commands::install_version,
-            commands::uninstall_version,
+            commands::version_cmds::install_version,
+            commands::version_cmds::uninstall_version,
             // Troubleshooting
-            commands::check_lock,
-            commands::clear_instance_data,
-            commands::clear_instance_venv,
-            commands::clear_pycache,
-            commands::clear_uv_cache,
-            commands::repair_instance,
-            commands::rebuild_instance_manifest,
+            commands::instance_cmds::check_lock,
+            commands::instance_cmds::clear_instance_data,
+            commands::instance_cmds::clear_instance_venv,
+            commands::instance_cmds::clear_pycache,
+            commands::component_cmds::clear_uv_cache,
+            commands::instance_cmds::repair_instance,
+            commands::instance_cmds::rebuild_instance_manifest,
             // Instance Management
-            commands::open_instance_core_folder,
-            commands::create_instance,
-            commands::delete_instance,
-            commands::update_instance,
-            commands::start_instance,
-            commands::stop_instance,
-            commands::restart_instance,
-            commands::get_instance_port,
-            commands::get_instance_webui_session,
+            commands::instance_cmds::open_instance_core_folder,
+            commands::instance_cmds::create_instance,
+            commands::instance_cmds::delete_instance,
+            commands::instance_cmds::update_instance,
+            commands::instance_cmds::start_instance,
+            commands::instance_cmds::stop_instance,
+            commands::instance_cmds::restart_instance,
+            commands::instance_cmds::get_instance_webui_session,
+            commands::instance_cmds::get_instance_logs,
             // Backup
-            commands::create_backup,
-            commands::restore_backup,
-            commands::delete_backup,
+            commands::backup_cmds::create_backup,
+            commands::backup_cmds::restore_backup,
+            commands::backup_cmds::delete_backup,
+            commands::backup_cmds::prepare_instance_webui,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -288,19 +305,10 @@ pub fn run() {
             }
 
             if matches!(event, tauri::RunEvent::Exit) {
-                let state: tauri::State<'_, AppState> = app_handle.state();
-                // Persist tracked instance IDs if enabled
-                if let Ok(cfg) = load_config() {
-                    if cfg.persist_instance_state {
-                        let tracked_ids = state.process_manager.get_active_ids();
-                        let _ = with_manifest_mut(|manifest| {
-                            manifest.tracked_instances_snapshot = tracked_ids;
-                            Ok(())
-                        });
-                    }
-                }
-                log::info!("Application exiting, stopping all instances...");
-                state.process_manager.stop_all_blocking();
+                // Background instances are owned by the detached `astr` daemon
+                // and intentionally keep running when the GUI exits.
+                log_follower::shutdown_shell_tasks(app_handle);
+                log::info!("Launcher GUI exiting; daemon and managed instances remain running");
             }
         });
 }

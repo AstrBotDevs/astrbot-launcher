@@ -4,6 +4,41 @@
 
 AstrBot Launcher是一款用于图形化管理AstrBot的桌面应用程序，提供版本下载、实例管理、数据备份以及Python运行环境自动化配置等完整功能支持。
 
+## 独立使用 astr CLI
+
+无需安装 Launcher。CLI 和桌面应用使用同一版本号，在同一份 [GitHub Release](https://github.com/AstrBotDevs/astrbot-launcher/releases/latest) 中发布。请先确认该版本包含 `install.sh` 或 `install.ps1`。
+
+**macOS / Linux（glibc）**
+
+```sh
+curl -fsSL https://github.com/AstrBotDevs/astrbot-launcher/releases/latest/download/install.sh | sh
+```
+
+安装到 `~/.local/bin/astr`。如果终端找不到命令，请将 `export PATH="$HOME/.local/bin:$PATH"` 加入 shell 配置并重新打开终端。
+
+**Windows PowerShell**
+
+```powershell
+irm https://github.com/AstrBotDevs/astrbot-launcher/releases/latest/download/install.ps1 | iex
+```
+
+安装到 `%LOCALAPPDATA%\astr\bin\astr.exe`，并将目录加入用户 PATH。两个安装脚本均支持 x64 和 ARM64，使用脚本内固定的 SHA-256 校验下载包，目标文件已存在时会停止安装。
+
+**运行与更新**
+
+```sh
+astr --version
+astr run                 # 在前台运行，按 Ctrl+C 停止
+astr instance start      # 另一种运行方式，由后台 daemon 托管
+astr instance list
+astr self-update --check      # 仅检查独立 CLI 的更新
+astr self-update              # 验证签名并更新独立 CLI
+```
+
+独立 CLI 与 Launcher 默认共用 `~/.astrbot_launcher` 下的数据和同一个后台 daemon。Launcher 内置的 `astr` 由 Launcher 更新。独立版的 `astr self-update` 只替换当前 CLI，运行中的 daemon 和实例保持原状。若新版本的通信协议不兼容，自动升级会停止，请安排停机后从同一份 Release 手动更新 CLI 和正在使用的 Launcher。
+
+可用 `astr self-update --version <版本号>` 切换到提供 `astr.json` 且协议兼容的指定版本。源码构建独立版时请使用 `cargo build --manifest-path src-tauri/Cargo.toml -p astr-cli --features self-update --release --locked`。
+
 ## 功能特性
 
 - 零侵入架构设计：运行环境与依赖统一在独立目录管理，避免污染系统
@@ -11,6 +46,21 @@ AstrBot Launcher是一款用于图形化管理AstrBot的桌面应用程序，提
 - 安全备份恢复：实例级备份与恢复，数据更安心
 - 运行时隔离：实例独立运行，杜绝环境冲突
 - 桌面友好集成：托盘驻留、开机自启即装即用
+
+## 用 Astr CLI 开发插件
+
+使用 `astr dev plugin` 创建 Python SDK 插件，连接 AstrBot 实例，执行静态检查并生成 ZIP 安装包。
+
+```sh
+astr dev plugin init nailong --author soulter --preset command --yes
+cd astrbot-plugin-nailong
+astr dev plugin check
+astr dev plugin run
+```
+
+在交互终端里可省略 `--yes` 和预设参数，按提示完成初始化。`run` 默认在 `ws://127.0.0.1:6196` 启动插件的 WebSocket 服务器。打开本机 AstrBot 的「安装插件 → 远程插件」，填入终端显示的地址并确认权限。也可以用 `astr dev plugin run --instance <id>` 联动 Launcher 管理的实例。按 Ctrl+C 停止 Runner 后，可执行 `astr dev plugin pack` 生成安装包。
+
+详见 [插件开发指南](docs/plugin-development.md)，包括预设、实例登记、WebSocket 连接和自动化用法。
 
 ## 平台支持级别
 

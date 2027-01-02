@@ -15,11 +15,15 @@
     "cargo:fmt": "cargo fmt --manifest-path src-tauri/Cargo.toml --all",
     "cargo:check": "cargo check --manifest-path src-tauri/Cargo.toml --workspace",
     "cargo:clippy": "cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets",
+    "check:boundaries": "node scripts/check-boundaries.mjs && node scripts/check-tauri-commands.mjs",
+    "test": "vitest run",
+    "test:e2e": "cargo test --manifest-path src-tauri/Cargo.toml -p astr-cli-lib-e2e",
     "fmt:all": "pnpm run fe:fmt && pnpm run cargo:fmt",
-    "check:all": "pnpm run fe:lint && pnpm run cargo:check"
+    "check:all": "pnpm run fe:lint && pnpm run check:boundaries && pnpm run cargo:check"
   },
   "dependencies": {
     "@ant-design/icons": "^6.3.2",
+    "@tanstack/react-query": "^5.108.7",
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-autostart": "~2.5.1",
     "@tauri-apps/plugin-dialog": "^2.7.2",
@@ -50,6 +54,7 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "prettier": "^3.9.6",
     "typescript": "~5.8.3",
-    "vite": "^7.3.7"
+    "vite": "^7.3.7",
+    "vitest": "^5.1.2"
   }
 }

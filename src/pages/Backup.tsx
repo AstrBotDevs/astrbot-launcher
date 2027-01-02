@@ -5,13 +5,17 @@ import { api } from '../api';
 import type { BackupInfo } from '../types';
 import { message } from '../antdStatic';
 import { useAppStore } from '../stores';
+import { useBackups, useInstances } from '../hooks/useResources';
+import { invalidateLauncherState, RESOURCE_KEYS } from '../queryClient';
 import { SKIP_OPERATION, useOperationRunner } from '../hooks/useOperationRunner';
 import { findLatestOrSkip } from '../hooks/operationGuards';
 import { useLockCheckModal } from '../hooks/useLockCheckModal';
 import { ConfirmModal } from '../components/ConfirmModal';
 import { LockCheckConfirmModal } from '../components/LockCheckConfirmModal';
 import { PageHeader } from '../components/PageHeader';
+import { QueryStateAlert } from '../components/QueryStateAlert';
 import { OPERATION_KEYS } from '../constants';
+import { backupBlockedMessage, instanceStateLabel } from '../utils/instanceStatus';
 import { handleApiError } from '../utils';
 
 const { Text } = Typography;
@@ -27,11 +31,17 @@ type BackupLockCheckPayload =
     };
 
 export default function Backup() {
-  const instances = useAppStore((s) => s.instances);
-  const backups = useAppStore((s) => s.backups);
-  const loading = useAppStore((s) => s.loading);
+  const { data: instances = [] } = useInstances();
+  const {
+    data: backups = [],
+    isLoading: backupsLoading,
+    isFetching: backupsFetching,
+    isError: backupsError,
+    error: backupsQueryError,
+    refetch: refetchBackups,
+  } = useBackups();
+  const loading = backupsLoading;
   const operations = useAppStore((s) => s.operations);
-  const rebuildSnapshotFromDisk = useAppStore((s) => s.rebuildSnapshotFromDisk);
   const { runOperation } = useOperationRunner();
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -39,6 +49,10 @@ export default function Backup() {
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [selectedBackup, setSelectedBackup] = useState<BackupInfo | null>(null);
   const [backupToDelete, setBackupToDelete] = useState<BackupInfo | null>(null);
+  const [webuiRecovery, setWebuiRecovery] = useState<{
+    instanceId: string;
+    message: string;
+  } | null>(null);
   const { lockCheckModal, closeLockCheckModal, handleLockCheckError } =
     useLockCheckModal<BackupLockCheckPayload>();
   const [createForm] = Form.useForm();
@@ -47,9 +61,9 @@ export default function Backup() {
     const key = OPERATION_KEYS.backupCreate;
     await runOperation({
       key,
-      reloadBefore: true,
+      invalidate: [RESOURCE_KEYS.backups],
       task: async () => {
-        const { instances: latestInstances } = useAppStore.getState();
+        const latestInstances = await api.listInstanceRows();
         const latestInstance = findLatestOrSkip(
           latestInstances,
           (i) => i.id === instanceId,
@@ -59,7 +73,7 @@ export default function Backup() {
           return SKIP_OPERATION;
         }
         if (latestInstance.state !== 'stopped') {
-          message.warning('请先停止实例再创建备份');
+          message.warning(backupBlockedMessage(latestInstance));
           return SKIP_OPERATION;
         }
 
@@ -99,9 +113,12 @@ export default function Backup() {
     const key = OPERATION_KEYS.backupRestore;
     await runOperation({
       key,
-      reloadBefore: true,
+      invalidate: [RESOURCE_KEYS.backups, RESOURCE_KEYS.instances],
       task: async () => {
-        const { backups: latestBackups, instances: latestInstances } = useAppStore.getState();
+        const [latestBackups, latestInstances] = await Promise.all([
+          api.listBackups(),
+          api.listInstanceRows(),
+        ]);
         const latestBackup = findLatestOrSkip(
           latestBackups,
           (b) => b.path === backupPath,
@@ -124,20 +141,25 @@ export default function Backup() {
           return SKIP_OPERATION;
         }
         if (targetInstance.state !== 'stopped') {
-          message.warning('请先停止实例再恢复备份');
+          message.warning(backupBlockedMessage(targetInstance));
           return SKIP_OPERATION;
         }
 
         if (!skipLockCheck) {
           await api.checkLock({ target: 'backup_restore', backupPath: latestBackup.path });
         }
-        await api.restoreBackup(latestBackup.path);
+        return await api.restoreBackup(latestBackup.path);
       },
-      onSuccess: () => {
-        message.success('备份恢复成功');
+      onSuccess: (result) => {
         setRestoreOpen(false);
         setSelectedBackup(null);
         closeLockCheckModal();
+        if (result.webui.status === 'available') {
+          message.success('备份恢复成功');
+        } else {
+          message.warning('数据已恢复，但 WebUI 准备失败');
+          setWebuiRecovery({ instanceId: result.instance_id, message: result.webui.message });
+        }
       },
       onError: (error) => {
         const handled = handleLockCheckError(error, {
@@ -162,15 +184,33 @@ export default function Backup() {
     await runRestoreBackup(selectedBackup.path);
   };
 
+  const handlePrepareWebuiRetry = async () => {
+    if (!webuiRecovery) return;
+    const instanceId = webuiRecovery.instanceId;
+    await runOperation({
+      key: OPERATION_KEYS.backupPrepareWebui(instanceId),
+      invalidate: [RESOURCE_KEYS.instances],
+      task: async () => {
+        await api.prepareInstanceWebui(instanceId);
+      },
+      onSuccess: () => {
+        message.success('WebUI 已就绪');
+        setWebuiRecovery(null);
+      },
+      onError: (error) => {
+        handleApiError(error);
+      },
+    });
+  };
+
   const handleDelete = async () => {
     if (!backupToDelete) return;
-
     const key = OPERATION_KEYS.backupDelete;
     await runOperation({
       key,
-      reloadBefore: true,
+      invalidate: [RESOURCE_KEYS.backups],
       task: async () => {
-        const { backups: latestBackups } = useAppStore.getState();
+        const latestBackups = await api.listBackups();
         if (!latestBackups.some((b) => b.path === backupToDelete.path)) {
           message.info('备份已删除');
           setDeleteOpen(false);
@@ -218,19 +258,23 @@ export default function Backup() {
   const isAutoGeneratedBackup = (backup: BackupInfo) => !!backup.metadata.auto_generated;
   const lockCheckModalLoading =
     lockCheckModal?.mode === 'checkFailed'
-      ? operations[
-          lockCheckModal.payload.action === 'create'
-            ? OPERATION_KEYS.backupCreate
-            : OPERATION_KEYS.backupRestore
-        ] || false
+      ? Boolean(
+          operations[
+            lockCheckModal.payload.action === 'create'
+              ? OPERATION_KEYS.backupCreate
+              : OPERATION_KEYS.backupRestore
+          ]
+        )
       : false;
 
-  // 所有实例的选项，运行中的实例标记为禁用
+  // 所有实例的选项，仅允许已停止的实例
   const instanceOptions = useMemo(
     () =>
       instances.map((i) => ({
         label:
-          i.state !== 'stopped' ? `${i.name} (${i.version}) - 运行中` : `${i.name} (${i.version})`,
+          i.state !== 'stopped'
+            ? `${i.name} (${i.version}) - ${instanceStateLabel(i)}`
+            : `${i.name} (${i.version})`,
         value: i.id,
         disabled: i.state !== 'stopped',
       })),
@@ -272,8 +316,10 @@ export default function Backup() {
       {
         title: '备注',
         key: 'remark',
-        render: (_: unknown, record: BackupInfo) =>
-          record.corrupted ? record.parse_error || 'backup.toml 解析失败' : '-',
+        render: (_: unknown, record: BackupInfo) => {
+          if (record.corrupted) return record.parse_error || 'backup.toml 解析失败';
+          return '-';
+        },
       },
       {
         title: '操作',
@@ -305,18 +351,27 @@ export default function Backup() {
     <>
       <PageHeader
         title="备份管理"
-        onRefresh={() => rebuildSnapshotFromDisk()}
-        refreshLoading={loading}
+        onRefresh={() => invalidateLauncherState()}
+        refreshLoading={backupsFetching}
         actions={
           <Button
             type="primary"
             icon={<SaveOutlined />}
             onClick={() => setCreateOpen(true)}
-            disabled={stoppedInstances.length === 0}
+            disabled={stoppedInstances.length === 0 || (backupsError && backups.length === 0)}
           >
             创建备份
           </Button>
         }
+      />
+
+      <QueryStateAlert
+        isError={backupsError}
+        isLoading={backupsLoading}
+        hasData={backups.length > 0}
+        error={backupsQueryError}
+        label="备份列表"
+        onRetry={() => refetchBackups()}
       />
 
       <Table
@@ -326,7 +381,12 @@ export default function Backup() {
         loading={loading}
         pagination={false}
         locale={{
-          emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无备份" />,
+          emptyText: (
+            <Empty
+              image={Empty.PRESENTED_IMAGE_SIMPLE}
+              description={backupsError ? '备份列表加载失败，请重试' : '暂无备份'}
+            />
+          ),
         }}
       />
 
@@ -337,8 +397,8 @@ export default function Backup() {
         onCancel={() => setCreateOpen(false)}
         onOk={() => createForm.submit()}
         closable={false}
-        confirmLoading={operations[OPERATION_KEYS.backupCreate]}
-        cancelButtonProps={{ disabled: operations[OPERATION_KEYS.backupCreate] }}
+        confirmLoading={Boolean(operations[OPERATION_KEYS.backupCreate])}
+        cancelButtonProps={{ disabled: Boolean(operations[OPERATION_KEYS.backupCreate]) }}
         destroyOnHidden
       >
         <Form form={createForm} layout="vertical" onFinish={handleCreate}>
@@ -371,7 +431,7 @@ export default function Backup() {
             </>
           )
         }
-        loading={operations[OPERATION_KEYS.backupRestore]}
+        loading={Boolean(operations[OPERATION_KEYS.backupRestore])}
         onConfirm={handleRestore}
         onCancel={() => {
           setRestoreOpen(false);
@@ -390,7 +450,7 @@ export default function Backup() {
             {backupToDelete && <Text type="secondary">文件名: {backupToDelete.filename}</Text>}
           </>
         }
-        loading={operations[OPERATION_KEYS.backupDelete]}
+        loading={Boolean(operations[OPERATION_KEYS.backupDelete])}
         lockOnLoading
         onConfirm={handleDelete}
         onCancel={() => {
@@ -405,6 +465,31 @@ export default function Backup() {
         onContinue={handleContinueAfterLockCheckFailure}
         onClose={closeLockCheckModal}
       />
+
+      {/* WebUI Recovery Modal: data restored, WebUI assets need a retry */}
+      <Modal
+        title="WebUI 准备失败"
+        open={webuiRecovery !== null}
+        onOk={handlePrepareWebuiRetry}
+        onCancel={() => setWebuiRecovery(null)}
+        okText="重试"
+        cancelText="稍后处理"
+        confirmLoading={
+          webuiRecovery
+            ? Boolean(operations[OPERATION_KEYS.backupPrepareWebui(webuiRecovery.instanceId)])
+            : false
+        }
+        cancelButtonProps={{
+          disabled: webuiRecovery
+            ? Boolean(operations[OPERATION_KEYS.backupPrepareWebui(webuiRecovery.instanceId)])
+            : false,
+        }}
+      >
+        <p>实例数据已恢复，但 WebUI 资产准备失败，面板暂时不可用。</p>
+        {webuiRecovery && <Text type="secondary">{webuiRecovery.message}</Text>}
+        <br />
+        <Text type="secondary">可以现在重试，或稍后在恢复完成后重新准备 WebUI。</Text>
+      </Modal>
     </>
   );
 }

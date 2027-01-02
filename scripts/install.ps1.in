@@ -1,0 +1,45 @@
+# Generated for one release by cli_release.py. Trust only the official release URL.
+& {
+    $ErrorActionPreference = 'Stop'
+    $bin = Join-Path $env:LOCALAPPDATA 'astr\bin'
+    $exe = Join-Path $bin 'astr.exe'
+    if (Test-Path -LiteralPath $exe) {
+        throw "$exe already exists. For an existing standalone installation, run & '$exe' update."
+    }
+
+    $arch = $env:PROCESSOR_ARCHITEW6432
+    if (!$arch) { $arch = $env:PROCESSOR_ARCHITECTURE }
+    switch ($arch) {
+        'AMD64' {
+            $target = 'x86_64-pc-windows-msvc'
+            $expected = '@x86_64-pc-windows-msvc@'
+        }
+        'ARM64' {
+            $target = 'aarch64-pc-windows-msvc'
+            $expected = '@aarch64-pc-windows-msvc@'
+        }
+        default { throw "Unsupported Windows architecture: $arch" }
+    }
+
+    $tmp = Join-Path $bin ('.astr-install-' + [guid]::NewGuid())
+    [void][IO.Directory]::CreateDirectory($tmp)
+    try {
+        $archive = Join-Path $tmp 'astr.tar.gz'
+        Invoke-WebRequest -UseBasicParsing -Uri "@release@/astr-$target.tar.gz" -OutFile $archive
+        if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne $expected) {
+            throw 'astr archive failed SHA-256 verification'
+        }
+        tar.exe -xzf $archive -C $tmp astr.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to extract astr.exe' }
+        [IO.File]::Move((Join-Path $tmp 'astr.exe'), $exe)
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
+
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (($userPath -split ';') -notcontains $bin) {
+        [Environment]::SetEnvironmentVariable('Path', "$bin;$userPath".TrimEnd(';'), 'User')
+    }
+    if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }
+    Write-Host "Installed astr @version@ to $exe"
+}

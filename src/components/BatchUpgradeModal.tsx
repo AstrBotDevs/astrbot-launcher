@@ -1,83 +1,29 @@
-import { Button, Modal, Progress, Space, Typography } from 'antd';
+import { Button, Modal, Space, Typography, Tag, Progress, Spin } from 'antd';
 import { WarningOutlined } from '@ant-design/icons';
-import { UPGRADE_STEPS } from '../constants';
-import type { InstanceStatus } from '../types';
+import { batchRunning, useBatchUpgrade } from '../hooks/useBatchUpgrade';
+import { useAppStore } from '../stores/useAppStore';
 
-export interface LockCheckItem {
-  instance: InstanceStatus;
-  detail: string;
-  lockingProcesses: string[];
-}
-
-export interface BatchUpgradeModalState {
-  open: boolean;
-  phase: 'confirm' | 'lockCheck' | 'upgrading' | 'done' | 'error';
-  total: number;
-  currentIndex: number;
-  currentInstanceName: string;
-  step: string | null;
-  progress: number;
-  error: string | null;
-  lockCheckItems: LockCheckItem[];
-}
-
-interface BatchUpgradeModalProps {
-  state: BatchUpgradeModalState;
-  instances: InstanceStatus[];
-  latestVersion: string | null;
-  onStart: () => void;
-  onContinueAfterLockCheck: () => void;
-  onClose: () => void;
-}
-
-function getStepTitle(step: string | null): string {
-  if (!step) {
-    return '准备中...';
-  }
-  return UPGRADE_STEPS.find((s) => s.key === step)?.title ?? step;
-}
-
-export function BatchUpgradeModal({
-  state,
-  instances,
-  latestVersion,
-  onStart,
-  onContinueAfterLockCheck,
-  onClose,
-}: BatchUpgradeModalProps) {
-  const {
-    open,
-    phase,
-    total,
-    currentIndex,
-    currentInstanceName,
-    step,
-    progress,
-    error,
-    lockCheckItems,
-  } = state;
-
-  const isConfirming = phase === 'confirm';
-  const isLockChecking = phase === 'lockCheck';
-  const isDone = phase === 'done';
-  const hasError = phase === 'error';
-  // Only allow closing via the upper-right/ESC/mask once the batch workflow is
-  // finished (success or error). During confirm/lockCheck/upgrading the user
-  // must use the explicit buttons to avoid accidental dismissal.
-  const allowClose = isDone || hasError;
-
+export function BatchUpgradeModal() {
+  const { state, start: onStart, close: onClose } = useBatchUpgrade();
+  const deployments = useAppStore((s) => s.deployments);
+  if (!state) return null;
+  const { instances, latestVersion, lockCheckItems, phase, outcomes } = state;
+  const running = batchRunning(phase);
+  const current = instances[outcomes.length];
+  const failed = outcomes.filter((o) => o.error !== null).length;
   return (
     <Modal
       title="批量更新实例"
-      open={open}
+      open
       footer={null}
-      closable={allowClose}
-      maskClosable={false}
-      keyboard={allowClose}
       onCancel={onClose}
+      zIndex={2000}
+      closable={!running}
+      keyboard={!running}
+      mask={{ closable: false }}
     >
-      {isConfirming && lockCheckItems.length === 0 && (
-        <Space direction="vertical" style={{ width: '100%' }}>
+      {phase === 'confirm' && lockCheckItems.length === 0 && (
+        <Space orientation="vertical" style={{ width: '100%' }}>
           <Typography.Text>
             确定要批量更新以下 {instances.length} 个实例到版本 {latestVersion} 吗？
           </Typography.Text>
@@ -97,8 +43,8 @@ export function BatchUpgradeModal({
         </Space>
       )}
 
-      {isConfirming && lockCheckItems.length > 0 && (
-        <Space direction="vertical" style={{ width: '100%' }}>
+      {phase === 'confirm' && lockCheckItems.length > 0 && (
+        <Space orientation="vertical" style={{ width: '100%' }}>
           <Typography.Text type="warning">
             <WarningOutlined style={{ marginRight: 8 }} />
             检测到以下实例存在可能被占用的文件，继续更新可能导致数据损坏：
@@ -110,54 +56,70 @@ export function BatchUpgradeModal({
                 <div>
                   <Typography.Text type="secondary">{item.detail}</Typography.Text>
                 </div>
-                {item.lockingProcesses.length > 0 && (
-                  <div>
-                    <Typography.Text type="secondary">
-                      占用进程: {item.lockingProcesses.join(', ')}
-                    </Typography.Text>
-                  </div>
-                )}
               </li>
             ))}
           </ul>
           <Typography.Text>仍要继续更新吗？</Typography.Text>
           <Space style={{ marginTop: 16 }}>
             <Button onClick={onClose}>取消</Button>
-            <Button type="primary" danger onClick={onContinueAfterLockCheck}>
+            <Button type="primary" danger onClick={onStart}>
               仍要更新
             </Button>
           </Space>
         </Space>
       )}
-
-      {isLockChecking && (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Typography.Text strong>正在检查文件锁...</Typography.Text>
-          <Progress percent={0} status="active" />
+      {running && (
+        <Space orientation="vertical" style={{ width: '100%' }} aria-live="polite">
+          <Space>
+            <Spin size="small" />
+            <Typography.Text strong>
+              {phase === 'lockCheck'
+                ? '正在检查文件锁'
+                : phase === 'downloading'
+                  ? '正在下载版本 ' + latestVersion
+                  : '正在更新 ' + current.name}
+            </Typography.Text>
+          </Space>
+          {phase === 'upgrading' && (
+            <>
+              <Progress
+                percent={Math.floor((outcomes.length * 100) / instances.length)}
+                status="active"
+                showInfo={false}
+              />
+              <Typography.Text type="secondary">
+                已完成 {outcomes.length} / {instances.length} ·{' '}
+                {deployments.get(current.id) ?? '正在升级'}
+              </Typography.Text>
+            </>
+          )}
         </Space>
       )}
-
-      {!isConfirming && !isLockChecking && (
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <Typography.Text strong>
-            {hasError ? '更新失败' : isDone ? '更新完成' : `正在更新：${currentInstanceName}`}
-          </Typography.Text>
-          <Typography.Text type="secondary">
-            {isDone ? '所有实例已更新' : getStepTitle(step)}
-          </Typography.Text>
-          <Progress
-            percent={progress}
-            status={hasError ? 'exception' : isDone ? 'success' : 'active'}
-          />
-          <Typography.Text type="secondary">
-            实例进度：{Math.min(currentIndex, total)} / {total}
-          </Typography.Text>
-          {error && <Typography.Text type="danger">{error}</Typography.Text>}
-          {(isDone || hasError) && (
-            <Button type="primary" onClick={onClose} style={{ marginTop: 8 }}>
-              关闭
-            </Button>
+      {(phase === 'done' || phase === 'error') && (
+        <Space orientation="vertical" style={{ width: '100%' }}>
+          {phase === 'error' ? (
+            <Typography.Text type="danger">{state.error}</Typography.Text>
+          ) : (
+            <Typography.Text strong>
+              批量更新完成，{outcomes.length - failed} 个成功，{failed} 个失败
+            </Typography.Text>
           )}
+          <div style={{ maxHeight: 260, overflow: 'auto' }}>
+            {outcomes.map(({ instance, error }) => (
+              <div key={instance.id} style={{ marginBlock: 6 }}>
+                <Tag color={error ? 'error' : 'success'}>{error ? '失败' : '成功'}</Tag>
+                {instance.name}
+                {error && (
+                  <div>
+                    <Typography.Text type="danger">{error}</Typography.Text>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+          <Button type="primary" onClick={onClose}>
+            关闭
+          </Button>
         </Space>
       )}
     </Modal>

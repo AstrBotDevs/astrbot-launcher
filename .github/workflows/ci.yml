@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'pnpm'
+      - run: pnpm install --frozen-lockfile
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Lint
+        run: pnpm run fe:lint
+      - name: Unit tests
+        run: pnpm run test
+      - name: Production build
+        run: pnpm run build
+      - name: Crate boundary check
+        run: pnpm run check:boundaries
+
+  cli-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check CLI release packaging and install scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign shellcheck
+          shellcheck scripts/install.sh.in
+          python3 scripts/test_cli_release.py
+
+  rust:
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux is the primary target; Windows/macOS guard platform-specific
+        # code paths that cannot be exercised on a single OS.
+        platform: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libxdo-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Format
+        working-directory: src-tauri
+        run: cargo fmt --all --check
+      - name: Clippy
+        working-directory: src-tauri
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      # The offline test fixtures stage host executables and package mock releases.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install uv for integration tests
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: latest-known
+          require-checksums: true
+          enable-cache: false
+      - name: Validate plugin check and packaging rules
+        working-directory: src-tauri/crates/astr-cli-lib
+        run: uv run --no-config --isolated --no-project --python 3.12 --with astrbot-plugin-sdk==0.0.1a1 python -I -B -m unittest discover -s tests/python -v
+      - name: Exercise plugin CLI and WebSocket Runner
+        working-directory: src-tauri
+        run: |
+          cargo build -p astr-cli --locked
+          uv run --no-config --isolated --no-project --python 3.12 --with astrbot-plugin-sdk==0.0.1a1 python -I -B crates/astr-cli/tests/plugin_workflow.py target/debug/astr -v
+      - name: Check bundled CLI has no self-update
+        working-directory: src-tauri
+        run: cargo test -p astr-cli --no-default-features --locked --test cli only_standalone_builds_offer_self_update
+      - name: Full workspace tests (incl. e2e)
+        if: matrix.platform == 'ubuntu-latest'
+        working-directory: src-tauri
+        run: cargo test --workspace --all-features --locked
+      - name: Library tests
+        if: matrix.platform != 'ubuntu-latest'
+        working-directory: src-tauri
+        run: cargo test -p astr-cli-lib -p astr-cli --all-features --locked

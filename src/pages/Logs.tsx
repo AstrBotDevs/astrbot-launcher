@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Button, Card, Empty, Select, Flex, Layout, Typography } from 'antd';
-import { ClearOutlined } from '@ant-design/icons';
+import { Card, Empty, Select, Flex, Layout, Typography } from 'antd';
 import Ansi from 'ansi-to-react';
 import { PageHeader } from '../components/PageHeader';
-import { useAppStore, useLogStore, type LogLevelFilter } from '../stores';
+import { api } from '../api';
+import { filterLogs, useLogStore, type LogLevelFilter } from '../stores';
+import { useInstances } from '../hooks/useResources';
+import { message } from '../antdStatic';
 
 const { Content } = Layout;
 
@@ -19,9 +21,8 @@ const levelOptions: { label: string; value: LogLevel }[] = [
 
 export default function Logs() {
   const [searchParams] = useSearchParams();
-  const instances = useAppStore((s) => s.instances);
-  const getFilteredLogs = useLogStore((s) => s.getFilteredLogs);
-  const clearLogs = useLogStore((s) => s.clearLogs);
+  const { data: instances = [] } = useInstances();
+  const mergeLogs = useLogStore((s) => s.mergeLogs);
 
   const [source, setSource] = useState<string>(() => {
     return searchParams.get('source') ?? 'system';
@@ -36,10 +37,8 @@ export default function Logs() {
   }, [instances]);
 
   const effectiveSource = sourceOptions.some((o) => o.value === source) ? source : 'system';
-  const logs = useMemo(
-    () => getFilteredLogs(effectiveSource, level),
-    [effectiveSource, level, getFilteredLogs]
-  );
+  const entries = useLogStore((s) => s.logsBySource[effectiveSource]);
+  const logs = useMemo(() => filterLogs(entries, level), [entries, level]);
 
   const handleScroll = () => {
     const el = containerRef.current;
@@ -51,11 +50,37 @@ export default function Logs() {
     const el = containerRef.current;
     if (!el || !shouldAutoScroll.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [logs.length]);
+  }, [logs]);
 
   useEffect(() => {
     shouldAutoScroll.current = true;
   }, [source, level]);
+
+  useEffect(() => {
+    if (effectiveSource === 'system') return;
+    let cancelled = false;
+    api
+      .getInstanceLogs(effectiveSource, 500)
+      .then((lines) => {
+        if (cancelled || lines.length === 0) return;
+        mergeLogs(effectiveSource, lines);
+      })
+      .catch((error: unknown) => {
+        // A missing log file on a never-started instance is normal; anything
+        // else (permissions, corrupt reads) must be visible.
+        const text = String(error);
+        if (
+          !text.includes('No such file') &&
+          !text.includes('not found') &&
+          !text.includes('系统找不到')
+        ) {
+          message.warning('读取历史日志失败，仅显示实时日志');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveSource, mergeLogs]);
 
   return (
     <Flex vertical style={{ height: '100%' }}>
@@ -71,15 +96,6 @@ export default function Logs() {
         />
         <Typography.Text type="secondary">级别</Typography.Text>
         <Select style={{ width: 120 }} value={level} options={levelOptions} onChange={setLevel} />
-        <Flex flex={1} />
-        <Button
-          icon={<ClearOutlined />}
-          size="small"
-          onClick={() => clearLogs(effectiveSource)}
-          disabled={logs.length === 0}
-        >
-          清空
-        </Button>
       </Flex>
 
       <Card
@@ -119,8 +135,8 @@ export default function Logs() {
             }}
           >
             <Flex vertical gap={0}>
-              {logs.map((entry, i) => (
-                <div key={`${entry.timestamp}-${i}`}>
+              {logs.map((entry) => (
+                <div key={entry.seq}>
                   <Ansi>{entry.message}</Ansi>
                 </div>
               ))}

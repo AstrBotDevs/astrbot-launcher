@@ -1,18 +1,25 @@
+import { useBatchUpgrade } from '../hooks/useBatchUpgrade';
+import { withDeployment } from '../stores/useAppStore';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { Alert, Modal, Select, Space, Typography } from 'antd';
 import { api } from '../api';
-import { useAppStore } from '../stores';
+import { useInstances } from '../hooks/useResources';
+import { queryClient, RESOURCE_KEYS } from '../queryClient';
 import { handleApiError } from '../utils';
 
 type InstallTarget = NonNullable<Awaited<ReturnType<typeof api.takePluginInstallRequest>>>;
 
+const refreshInstances = () => queryClient.invalidateQueries({ queryKey: RESOURCE_KEYS.instances });
+
 export function PluginInstallRequest() {
   const navigate = useNavigate();
-  const instances = useAppStore((s) => s.instances);
-  const reloadSnapshot = useAppStore((s) => s.reloadSnapshot);
+  const batchOpen = useBatchUpgrade((s) => s.state !== null);
   const [target, setTarget] = useState<InstallTarget | null>(null);
+  // Cache-only observer: the app-level snapshot already polls; this modal
+  // only needs fresh rows after its own invalidation.
+  const { data: instances = [] } = useInstances(target !== null, { refetchInterval: false });
   const [instanceId, setInstanceId] = useState<string>();
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
@@ -30,11 +37,11 @@ export function PluginInstallRequest() {
       }
       setTarget(request);
       setInstanceId(undefined);
-      await reloadSnapshot();
+      await refreshInstances();
     } catch (error) {
       handleApiError(error);
     }
-  }, [reloadSnapshot]);
+  }, []);
 
   useEffect(() => {
     let disposed = false;
@@ -66,8 +73,11 @@ export function PluginInstallRequest() {
     busyRef.current = true;
     setBusy(true);
     try {
-      if (selected.state === 'stopped') await api.startInstance(selected.id);
-      else await api.getInstancePort(selected.id);
+      // `available()` already confirmed the row state from the freshly
+      // fetched snapshot; a running instance needs no extra liveness probe
+      // before navigation (the WebUI page handles a stale row itself).
+      if (selected.state === 'stopped')
+        await withDeployment(selected.id, '正在启动', () => api.startInstance(selected.id));
       const query = new window.URLSearchParams({ market_plugin_id: target.market_plugin_id });
       if (target.registry_url) query.set('registry_url', target.registry_url);
       navigate(`/webui/${encodeURIComponent(selected.id)}?${query}`);
@@ -77,7 +87,7 @@ export function PluginInstallRequest() {
     } finally {
       busyRef.current = false;
       setBusy(false);
-      void reloadSnapshot();
+      void refreshInstances();
       void loadRequest();
     }
   };
@@ -85,19 +95,20 @@ export function PluginInstallRequest() {
   return (
     <Modal
       title="安装 AstrBot 插件"
-      open={target !== null}
+      open={target !== null && !busy && !batchOpen}
       onCancel={() => {
-        if (!busyRef.current) setTarget(null);
+        if (!busyRef.current) {
+          setTarget(null);
+          // Requests are queued backend-side; move on to the next one.
+          void loadRequest();
+        }
       }}
       onOk={() => {
         void openInstance();
       }}
       okText={selected?.state === 'stopped' ? '启动并继续' : '继续'}
       cancelText="取消"
-      confirmLoading={busy}
-      closable={!busy}
       maskClosable={!busy}
-      cancelButtonProps={{ disabled: busy }}
       okButtonProps={{ disabled: !selected || !available(selected) }}
     >
       <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
@@ -113,7 +124,6 @@ export function PluginInstallRequest() {
           placeholder="选择实例"
           style={{ width: '100%' }}
           value={instanceId}
-          disabled={busy}
           onChange={setInstanceId}
           options={instances.map((instance) => ({
             value: instance.id,

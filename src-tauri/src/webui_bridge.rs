@@ -4,8 +4,8 @@
 //! `webui_bridge.js`): it seeds the dashboard session and exposes the
 //! `window.astrbotDesktop` bridge so the WebUI delegates restarts to the launcher.
 
-use tauri::plugin::{Builder, TauriPlugin};
 use tauri::Runtime;
+use tauri::plugin::{Builder, TauriPlugin};
 
 const WEBUI_BRIDGE_SCRIPT: &str = include_str!("webui_bridge.js");
 
