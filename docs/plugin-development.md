@@ -48,6 +48,23 @@ astr dev plugin init [目录] [--author 作者] [--desc 描述]
 
 模板位于 [astr-cli/templates/plugin](../src-tauri/crates/astr-cli/templates/plugin/)，随 CLI 版本更新。生成后的项目由开发者自行维护。
 
+## 在 VS Code 中开发（实验性）
+
+安装支持 `astr dev plugin lsp` 的 CLI 和 [AstrBot Plugin 扩展](../extensions/vscode/README.md)。在 VS Code 的扩展面板选择「从 VSIX 安装」，然后打开包含 `metadata.yaml` 或 `metadata.yml` 的 SDK 插件根目录。也可把多个插件根目录分别添加到工作区。扩展只在受信任的工作区启动。
+
+如果 VS Code 找不到正确的 `astr`，在用户设置中把 `astrbot.plugin.astrPath` 设为可执行文件的绝对路径。更换 CLI 后，可在命令面板执行 `AstrBot: Restart Plugin Language Server`。
+
+- 在插件类的空行输入 `@on.`、`@hooks.` 或 `@lifecycle.`，选择补全项即可生成异步方法、带类型的参数和缺少的导入。按 Tab 切换可编辑位置。在已有方法上方补全时会保留原方法。悬停在装饰器名称上可查看 SDK 用法和所需能力。
+- 入口文件中的 SDK 调用也会检查能力声明。例如，写下 `ctx = self.context` 后调用 `ctx.models.chat(...)`，若清单的 `capabilities.required` 和 `capabilities.optional` 均未声明 `models.chat`，调用处会显示提示。检查器可识别直接引用、简单别名以及标注了 `PluginContext` 的参数。动态调用可能无法识别。编辑器不会自动修改权限。
+- 在清单的 `runtime.entrypoint` 上按 F12 跳到 Python 入口类。在能力列表的 `- id: ` 后触发补全，查看检查器已知的能力 ID。
+- 「问题」面板会显示来源为 `astr` 的诊断。清单、Python 入口、配置表单和依赖文件使用未保存的编辑内容。View 和 Skill 使用磁盘文件。插件代码不会被导入，也不会安装插件依赖。
+
+其他 LSP 客户端可以为每个插件启动一个进程。默认使用标准输入输出，省略 `--project` 时从当前目录向上查找项目。该命令等待编辑器发送 LSP 消息，不能与 `--json` 或 `--json-stream` 一起使用。
+
+```sh
+astr dev plugin lsp --stdio --project ./astrbot-plugin-nailong
+```
+
 ## 连接真实 Core
 
 ```text

@@ -39,15 +39,45 @@ FORM_TYPES = {
 }
 CHECKER_SDK = Version(version("astrbot-plugin-sdk"))
 SCALARS = {"str", "int", "float", "bool"}
-# Only unambiguous SDK methods on Star.context are checked. In particular,
-# calls through arbitrary aliases are not evidence of a missing capability.
+# Non-default grants used by the pinned PluginContext services. The SDK
+# grants storage.kv, assets.transfer, models.inspect and session.locale itself.
 CONTEXT_CALLS = {
     "models.chat": "models.chat",
     "models.rerank": "models.rerank",
     "models.embed": "models.embed",
     "models.transcribe": "models.transcribe",
     "models.synthesize": "models.synthesize",
+    "models.decision.ask": "models.decision",
+    "models.decision.choose": "models.decision",
+    "models.decision.yes_no": "models.decision",
     "messages.send": "message.send",
+    "sessions.wait": "message.wait",
+    "agent.create": "agent.run",
+    "agent.run_turn": "agent.run",
+    "t2i.html": "render.image",
+    "t2i.text": "render.image",
+    "plugins.get": "plugin.inspect",
+    "plugins.list": "plugin.inspect",
+    "plugins.reload": "plugin.reload",
+    "personas.get_persona": "persona.read",
+    "personas.get_all_personas": "persona.read",
+    "personas.resolve_selected_persona": "persona.read",
+    "conversations.get_current_conversation_id": "conversation.read",
+    "conversations.get_conversation": "conversation.read",
+    "conversations.get_conversations": "conversation.read",
+    "conversations.get_events": "conversation.read",
+    "conversations.new_conversation": "conversation.write",
+    "conversations.switch_conversation": "conversation.write",
+    "conversations.update_conversation": "conversation.write",
+    "conversations.add_message_pair": "conversation.write",
+    "conversations.append_message": "conversation.write",
+    "conversations.append_plugin_event": "conversation.write",
+    "conversations.fork_conversation": "conversation.write",
+    "conversations.delete_conversation": "conversation.write",
+    "service.provide": "service.provide",
+    "service.attach": "service.call",
+    "service.require": "service.call",
+    "service.probe": "service.call",
     "tools.register": "llm.tool.register",
     "tools.unregister": "llm.tool.register",
     "web.route": "web.route",
@@ -174,6 +204,10 @@ def _body_nodes(function):
 def _direct_calls(method):
     """Restrict hard errors to straightforward, unconditional statements."""
     for stmt in method.body:
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            if isinstance(stmt.items[0].context_expr, ast.Call):
+                yield stmt.items[0].context_expr
+            break
         if not isinstance(stmt, (ast.Expr, ast.Assign, ast.AnnAssign, ast.Return)):
             break
         value = stmt.value
@@ -185,9 +219,83 @@ def _direct_calls(method):
             break
 
 
+class _ContextCalls(ast.NodeVisitor):
+    """Follow explicit SDK context and service aliases within one function."""
+
+    def __init__(self, method, imports, fields):
+        self.calls = []
+        self.aliases = fields.copy()
+        self.assignments = set(method.body)
+        args = method.args
+        for arg in args.posonlyargs + args.args + args.kwonlyargs:
+            annotation = arg.annotation
+            if isinstance(annotation, ast.Constant) and isinstance(annotation.value, str):
+                base = annotation.value.partition("[")[0].strip()
+                first, dot, tail = base.partition(".")
+                context_type = imports.get(first, first) + dot + tail
+            else:
+                if isinstance(annotation, ast.Subscript):
+                    annotation = annotation.value
+                context_type = _qualified(annotation, imports)
+            if context_type in (
+                "astrbot_plugin.PluginContext", "astrbot_plugin.context.PluginContext"
+            ) or (not annotation and method.name == "__init__" and arg.arg in ("ctx", "context")):
+                self.aliases[arg.arg] = ""
+        for stmt in method.body:
+            self.visit(stmt)
+
+    def resolve(self, expr):
+        name = _qualified(expr, {})
+        suffix = []
+        while name:
+            if name in self.aliases:
+                return ".".join(filter(None, (self.aliases[name], *reversed(suffix))))
+            name, _, attr = name.rpartition(".")
+            suffix.append(attr)
+        return None
+
+    def visit_Call(self, node):
+        path = self.resolve(node.func)
+        if path in CONTEXT_CALLS:
+            self.calls.append((node, path))
+        self.generic_visit(node)
+
+    def visit_Assign(self, node):
+        self.visit(node.value)
+        value = self.resolve(node.value)
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            key = _qualified(target, {})
+            if key and (isinstance(target, ast.Name) or key.startswith("self.")):
+                # A conditional assignment cannot establish a definite alias.
+                if value is not None and node in self.assignments:
+                    self.aliases[key] = value
+                else:
+                    self.aliases.pop(key, None)
+
+    def visit_AnnAssign(self, node):
+        if node.value is not None:
+            self.visit_Assign(node)
+
+    def visit_FunctionDef(self, node):
+        # Nested registrations such as @ctx.web.route execute the decorator
+        # in the enclosing scope. The nested body has its own bindings.
+        for decorator in node.decorator_list:
+            self.visit(decorator)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        pass
+
+    def visit_Lambda(self, node):
+        pass
+
+
 class _Report:
-    def __init__(self, root):
+    def __init__(self, root, buffers):
         self.root = root
+        self.buffers = buffers
         self.metadata = None
         self.data = {
             "diagnostics": [],
@@ -215,6 +323,15 @@ class _Report:
             ),
         }
 
+    # Editor buffers use the same validated project paths as disk inputs.
+    def has_file(self, path):
+        return path in self.buffers or path.is_file()
+
+    def read_text(self, path, encoding="utf-8"):
+        if path in self.buffers:
+            return self.buffers[path]
+        return path.read_text(encoding=encoding)
+
     def issue(self, code, path, message, hint, line=1, severity="error"):
         self.data["diagnostics"].append(
             {
@@ -233,7 +350,7 @@ class _Report:
         try:
             for path in METADATA_FILENAMES:
                 file = _file(self.root, path)
-                if file.is_file():
+                if self.has_file(file):
                     break
             else:
                 self.issue(
@@ -243,9 +360,14 @@ class _Report:
                     "Add metadata.yaml to the plugin root.",
                 )
                 return
-            if file.stat().st_size > 1024 * 1024:
+            size = (
+                len(self.buffers[file].encode("utf-8"))
+                if file in self.buffers
+                else file.stat().st_size
+            )
+            if size > 1024 * 1024:
                 raise ValueError("Plugin metadata exceeds 1 MiB")
-            raw = yaml.safe_load(file.read_text(encoding="utf-8"))
+            raw = yaml.safe_load(self.read_text(file))
             if not isinstance(raw, dict):
                 raise TypeError("Expected a YAML mapping")
             meta = parse_metadata(raw)
@@ -260,6 +382,7 @@ class _Report:
             )
             if meta.runtime.language != "python":
                 raise ValueError("The SDK Runner currently supports only Python")
+            self.manifest_path = path
             self.metadata = meta
         except yaml.YAMLError as exc:
             mark = getattr(exc, "problem_mark", None)
@@ -277,8 +400,8 @@ class _Report:
 
     def configuration(self):
         if (
-            _file(self.root, "config.schema.json").is_file()
-            and _file(self.root, "_conf_schema.json").is_file()
+            self.has_file(_file(self.root, "config.schema.json"))
+            and self.has_file(_file(self.root, "_conf_schema.json"))
         ):
             self.issue(
                 "config.shadowed",
@@ -289,9 +412,9 @@ class _Report:
             )
         for path in ("config.schema.json", "_conf_schema.json"):
             file = _file(self.root, path)
-            if file.is_file():
+            if self.has_file(file):
                 try:
-                    _fields(json.loads(file.read_text(encoding="utf-8-sig")))
+                    _fields(json.loads(self.read_text(file, "utf-8-sig")))
                     self.data["config_schema"] = path
                 except (TypeError, ValueError) as exc:
                     self.issue(
@@ -308,8 +431,8 @@ class _Report:
         source = "pyproject.toml"
         pyproject = _file(self.root, source)
         requirements = []
-        if pyproject.is_file():
-            project = tomllib.loads(pyproject.read_text(encoding="utf-8")).get("project", {})
+        if self.has_file(pyproject):
+            project = tomllib.loads(self.read_text(pyproject)).get("project", {})
             if not isinstance(project, dict) or not isinstance(project.get("dynamic", []), list):
                 raise ValueError("Expected a [project] table and a list of dynamic fields")
             if "dependencies" in project.get("dynamic", []):
@@ -322,11 +445,11 @@ class _Report:
         if not requirements:
             source = "requirements.txt"
             file = _file(self.root, source)
-            if not file.is_file():
+            if not self.has_file(file):
                 return
             requirements = [
                 s.strip()
-                for s in file.read_text(encoding="utf-8").splitlines()
+                for s in self.read_text(file).splitlines()
                 if s.strip() and not s.lstrip().startswith("#")
             ]
 
@@ -446,13 +569,13 @@ class _Report:
         runtime = self.metadata.runtime
         module = _file(self.root, runtime.module.replace(".", "/"))
         package = module / "__init__.py"
-        if module.is_dir() and _file(self.root, package.relative_to(self.root)).is_file():
+        if module.is_dir() and self.has_file(_file(self.root, package.relative_to(self.root))):
             path = package
         else:
             path = module.with_suffix(".py")
         relative = path.relative_to(self.root).as_posix()
         self.data["entrypoint_path"] = relative
-        if not _file(self.root, relative).is_file():
+        if not self.has_file(_file(self.root, relative)):
             self.issue(
                 "entrypoint.missing",
                 relative,
@@ -461,7 +584,8 @@ class _Report:
             )
             return
         try:
-            tree = ast.parse(path.read_bytes(), filename=relative)
+            source = self.buffers[path] if path in self.buffers else path.read_bytes()
+            tree = ast.parse(source, filename=relative)
         except SyntaxError as exc:
             self.issue("entrypoint.syntax", relative, exc.msg, "Fix the Python syntax.", exc.lineno)
             return
@@ -488,6 +612,8 @@ class _Report:
                     )
                 return
             owner = cls
+        if self.buffers:
+            self.data["entrypoint_line"] = owner.lineno
         imports = _imports(tree)
         bases = {
             _qualified(b.value if isinstance(b, ast.Subscript) else b, imports) for b in owner.bases
@@ -510,7 +636,11 @@ class _Report:
                 owner.lineno,
                 "info",
             )
-        _Handlers(self, relative, imports).inspect(owner, known_star)
+        handlers = _Handlers(self, relative, imports)
+        handlers.inspect(owner, known_star)
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                handlers.check_context(node, {}, True)
 
 
 class _Handlers:
@@ -536,30 +666,38 @@ class _Handlers:
             "info",
         )
 
+    def check_context(self, method, fields, known_star):
+        uses = _ContextCalls(method, self.imports, fields)
+        direct = set(_direct_calls(method)) if known_star else set()
+        for call, service in uses.calls:
+            permission = CONTEXT_CALLS[service]
+            dynamic = service in ("tools.register", "tools.unregister", "web.route")
+            if not dynamic and call in direct:
+                self.permission(permission, call)
+            elif permission not in self.report.metadata.capabilities.all_ids:
+                self.report.issue(
+                    "capability.conditional",
+                    self.path,
+                    f"Conditional or dynamic call to {service} may require {permission}.",
+                    f"Check the runtime path and declare {{id: {permission}}} "
+                    f"in {self.report.manifest_path} if needed.",
+                    call.lineno,
+                    "info",
+                )
+            elif dynamic:
+                self.unknown(call, "Dynamic service registration.")
+        return uses.aliases
+
     def inspect(self, cls, known_star):
-        for method in cls.body:
-            if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            direct = set(_direct_calls(method)) if known_star else set()
-            for call in (n for n in _body_nodes(method) if isinstance(n, ast.Call)):
-                target = _qualified(call.func, {})
-                if target.startswith("self.context."):
-                    service = target.removeprefix("self.context.")
-                    permission = CONTEXT_CALLS.get(service)
-                    dynamic = service in ("tools.register", "tools.unregister", "web.route")
-                    if not dynamic and call in direct:
-                        self.permission(permission, call)
-                    elif permission and permission not in self.report.metadata.capabilities.all_ids:
-                        self.report.issue(
-                            "capability.conditional",
-                            self.path,
-                            f"Conditional or dynamic call may require {permission}.",
-                            "Check the runtime path and optional grants.",
-                            call.lineno,
-                            "info",
-                        )
-                    elif dynamic:
-                        self.unknown(call, "Dynamic service registration.")
+        methods = [m for m in cls.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        fields = {"self.context": ""}
+        for method in methods:
+            if method.name == "__init__":
+                bindings = self.check_context(method, fields, known_star)
+                fields.update({k: v for k, v in bindings.items() if k.startswith("self.")})
+        for method in methods:
+            if method.name != "__init__":
+                self.check_context(method, fields, known_star)
             registered = False
             for decorator in method.decorator_list:
                 target = decorator.func if isinstance(decorator, ast.Call) else decorator
@@ -590,7 +728,8 @@ class _Handlers:
                 "capability.missing",
                 node,
                 f"Missing capability: {permission}",
-                f"Add {{id: {permission}}} to capabilities.required or capabilities.optional.",
+                f"Add {{id: {permission}}} to capabilities.required or "
+                f"capabilities.optional in {self.report.manifest_path}.",
             )
 
     def registration(self, method, decorator, group, name):
@@ -756,9 +895,9 @@ class _Handlers:
                 self.unknown(arg, f"Cannot resolve the type of {arg.arg!r}.")
 
 
-def check(root: Path) -> dict:
+def check(root: Path, buffers: dict[Path, str] | None = None) -> dict:
     """Return static findings. A successful report does not attest to runtime behavior."""
-    report = _Report(root)
+    report = _Report(root, buffers or {})
     report.read_manifest()
     statuses = report.data["checks"] = {
         "metadata": "passed" if report.metadata else "failed",

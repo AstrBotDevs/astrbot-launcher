@@ -8,6 +8,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use crate::component::PythonRuntime;
+use crate::config::AppConfig;
 use crate::context::AppContext;
 use crate::error::{AppError, Result};
 use crate::network::{default_index, proxy::apply_proxy_env, proxy_env_vars};
@@ -50,8 +51,7 @@ pub fn project_root(project: Option<&Path>) -> Result<PathBuf> {
     ))
 }
 
-fn uv(ctx: &AppContext, root: &Path) -> Result<Command> {
-    let paths = &ctx.paths;
+fn uv(paths: &Paths, config: &AppConfig, root: &Path) -> Result<Command> {
     // An activated plugin venv may have placed its own Python and uv on PATH.
     // Exclude project-controlled search paths even when launched from a subdirectory.
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -77,8 +77,8 @@ fn uv(ctx: &AppContext, root: &Path) -> Result<Command> {
             })?
     };
     let mut cmd = Command::new(exe);
-    apply_proxy_env(&mut cmd, &proxy_env_vars(&ctx.config)?);
-    cmd.env("UV_DEFAULT_INDEX", default_index(&ctx.config))
+    apply_proxy_env(&mut cmd, &proxy_env_vars(config)?);
+    cmd.env("UV_DEFAULT_INDEX", default_index(config))
         .env(
             "PATH",
             std::env::join_paths(search).map_err(|e| AppError::config(e.to_string()))?,
@@ -127,6 +127,36 @@ pub struct Package<'a> {
     pub force: bool,
 }
 
+// Keep imports and uv configuration isolated from the project, including
+// when clients start the server from an activated plugin environment.
+fn sdk_tool(paths: &Paths, config: &AppConfig, root: &Path, tool: &Path) -> Result<Command> {
+    std::fs::write(tool.join("check.py"), include_str!("check.py"))?;
+    let mut cmd = uv(paths, config, root)?;
+    cmd.current_dir(tool)
+        .args(["run", "--no-project", "--isolated", "--python"])
+        .arg(interpreter(paths))
+        .args(["--with", SDK]);
+    Ok(cmd)
+}
+
+const PYTHON: [&str; 5] = ["python", "-I", "-B", "-X", "utf8"];
+
+/// Run a single-project language server. Only LSP frames may go to stdout.
+pub async fn language_server(paths: &Paths, root: &Path) -> Result<i32> {
+    let tool = tempfile::tempdir()?;
+    std::fs::write(tool.path().join("lsp.py"), include_str!("lsp.py"))?;
+    std::fs::write(tool.path().join("handlers.py"), include_str!("handlers.py"))?;
+    let status = sdk_tool(paths, &AppConfig::load(paths)?, root, tool.path())?
+        .args(["--quiet", "--with", "pygls==2.1.1"])
+        .args(PYTHON)
+        .arg("lsp.py")
+        .arg(root)
+        .stdin(Stdio::inherit())
+        .status()
+        .await?;
+    Ok(status.code().unwrap_or(1))
+}
+
 /// Use the same embedded checker before running, while planning a package and
 /// when verifying the actual archive. The temporary directory has no project
 /// imports, venv, .python-version, or local uv configuration.
@@ -136,30 +166,14 @@ pub async fn inspect(
     strict: bool,
     package: Option<Package<'_>>,
 ) -> Result<Value> {
-    let paths = &ctx.paths;
     let tool = tempfile::tempdir()?;
-    for (name, content) in [
-        ("check.py", include_str!("check.py")),
-        ("pack.py", include_str!("pack.py")),
-        ("inspect_plugin.py", include_str!("inspect_plugin.py")),
-    ] {
-        std::fs::write(tool.path().join(name), content)?;
-    }
-    let mut cmd = uv(ctx, root)?;
-    cmd.current_dir(tool.path())
-        .args(["run", "--no-project", "--isolated", "--python"])
-        .arg(interpreter(paths))
-        .args([
-            "--with",
-            SDK,
-            "python",
-            "-I",
-            "-B",
-            "-X",
-            "utf8",
-            "inspect_plugin.py",
-        ])
-        .arg(root);
+    std::fs::write(tool.path().join("pack.py"), include_str!("pack.py"))?;
+    std::fs::write(
+        tool.path().join("inspect_plugin.py"),
+        include_str!("inspect_plugin.py"),
+    )?;
+    let mut cmd = sdk_tool(&ctx.paths, &ctx.config, root, tool.path())?;
+    cmd.args(PYTHON).arg("inspect_plugin.py").arg(root);
     if strict {
         cmd.arg("--strict");
     }
@@ -229,7 +243,7 @@ pub async fn prepare_runner(
     let requirements = tmp.path().join("requirements.txt");
     std::fs::write(&requirements, deps.join("\n"))?;
     execute(
-        uv(ctx, root)?
+        uv(paths, &ctx.config, root)?
             .current_dir(tmp.path())
             .args(["venv", "--no-project", "--clear", "--python"])
             .arg(python)
@@ -238,7 +252,7 @@ pub async fn prepare_runner(
     )
     .await?;
     execute(
-        uv(ctx, root)?
+        uv(paths, &ctx.config, root)?
             .current_dir(root)
             .args(["pip", "install", "--python"])
             .arg(&exe)

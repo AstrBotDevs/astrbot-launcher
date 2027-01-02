@@ -6,8 +6,9 @@ mod target;
 
 use std::path::PathBuf;
 
-use astr_cli_lib::dev::{Package, inspect, project_root};
+use astr_cli_lib::dev::{Package, inspect, language_server, project_root};
 use astr_cli_lib::error::Result;
+use astr_cli_lib::paths::Paths;
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
@@ -29,6 +30,15 @@ pub enum DevCommand {
 pub enum PluginCommand {
     /// Generate a project from an offline starter template.
     Init(init::InitArgs),
+    /// Serve SDK diagnostics and editor features over stdio (experimental).
+    Lsp {
+        /// Plugin root (default: nearest ancestor with metadata.yaml).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Use stdin/stdout for LSP messages (the default and only transport).
+        #[arg(long)]
+        stdio: bool,
+    },
     /// Start a local WebSocket Runner for a trusted plugin.
     Run(run::RunArgs),
     /// Statically validate a plugin without importing its code.
@@ -62,18 +72,26 @@ pub struct PackArgs {
     force: bool,
 }
 
-pub async fn dev_cmd(ctx: &CliContext, DevCommand::Plugin(cmd): DevCommand) -> Result<i32> {
+pub async fn dev_cmd(
+    paths: &Paths,
+    context: impl FnOnce() -> Result<CliContext>,
+    DevCommand::Plugin(cmd): DevCommand,
+) -> Result<i32> {
     match cmd {
-        PluginCommand::Init(args) => init::init(ctx, args),
-        PluginCommand::Run(args) => run::run(ctx, args).await,
-        PluginCommand::Check(args) => check(ctx, args, None).await,
+        PluginCommand::Lsp { project, .. } => {
+            let root = project_root(project.as_deref())?;
+            language_server(paths, &root).await
+        }
+        PluginCommand::Init(args) => init::init(&context()?, args),
+        PluginCommand::Run(args) => run::run(&context()?, args).await,
+        PluginCommand::Check(args) => check(&context()?, args, None).await,
         PluginCommand::Pack(args) => {
             let packaging = Package {
                 out_dir: &args.out_dir,
                 dry_run: args.dry_run,
                 force: args.force,
             };
-            check(ctx, args.check, Some(packaging)).await
+            check(&context()?, args.check, Some(packaging)).await
         }
     }
 }

@@ -1,0 +1,5 @@
+src/**
+node_modules/**
+pnpm-*.yaml
+tsconfig.json
+.gitignore
